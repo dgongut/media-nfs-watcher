@@ -1,0 +1,22 @@
+services:
+  plex-nfs-watcher:
+    build: .
+    image: plex-nfs-watcher:local
+    container_name: plex-nfs-watcher
+    restart: unless-stopped
+    env_file: .env   # PLEX_TOKEN lives here, see .env-example
+    environment:
+      TZ: Europe/Madrid
+      PLEX_URL: http://192.168.1.10:32400
+      # PLEX_PATH=PATH_IN_THIS_CONTAINER, separated by ";"
+      PREFIXES: "/media=/volume1/media"
+      # IGNORE: "*/incomplete/*;*/To sort/*"
+      # SECTIONS: "1,2"
+    volumes:
+      # Mount every folder Plex has a library in. Read-only is enough.
+      - /volume1/media:/volume1/media:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

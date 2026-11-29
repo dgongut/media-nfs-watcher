@@ -1,0 +1,7 @@
+# MacOS stuff
+.DS_Store
+
+# Secrets and local overrides
+.env
+*.env
+compose.override.yaml
