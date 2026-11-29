@@ -1,5 +1,8 @@
 # plex-nfs-watcher
 [![](https://badgen.net/badge/icon/github?icon=github&label)](https://github.com/dgongut/plex-nfs-watcher)
+[![](https://badgen.net/badge/icon/docker?icon=docker&label)](https://hub.docker.com/r/dgongut/plex-nfs-watcher)
+[![Docker Pulls](https://badgen.net/docker/pulls/dgongut/plex-nfs-watcher?icon=docker&label=pulls)](https://hub.docker.com/r/dgongut/plex-nfs-watcher/)
+[![Docker Image Size](https://badgen.net/docker/size/dgongut/plex-nfs-watcher?icon=docker&label=image%20size)](https://hub.docker.com/r/dgongut/plex-nfs-watcher/)
 ![Github stars](https://badgen.net/github/stars/dgongut/plex-nfs-watcher?icon=github&label=stars)
 ![Github last-commit](https://img.shields.io/github/last-commit/dgongut/plex-nfs-watcher)
 ![Github license](https://badgen.net/github/license/dgongut/plex-nfs-watcher)
@@ -41,48 +44,44 @@ Plex detects new files through inotify, and inotify **does not work on network s
 
 You need Docker on the Linux machine that physically holds the disks (your NAS), and network access from there to Plex.
 
-### 1. Get the project
-
-```bash
-git clone https://github.com/dgongut/plex-nfs-watcher.git
-```
-
-```bash
-cd plex-nfs-watcher
-```
-
-### 2. Set your Plex token
-
-```bash
-cp .env-example .env
-```
-
-Edit `.env` and fill in `PLEX_TOKEN`. [How to find your token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/).
-
-### 3. Adjust `compose.yaml`
-
-Three things to change:
+### 1. Copy this `docker-compose.yaml`
 
 ```yaml
+services:
+  plex-nfs-watcher:
+    image: dgongut/plex-nfs-watcher:latest
+    container_name: plex-nfs-watcher
+    restart: unless-stopped
     environment:
-      PLEX_URL: http://192.168.1.10:32400      # where Plex is
-      PREFIXES: "/media=/volume1/media"        # path in Plex = path in this container
+      - TZ=Europe/Madrid
+      - PLEX_TOKEN=
+      - PLEX_URL=http://192.168.1.10:32400
+      - PREFIXES=/media=/volume1/media
+      #- IGNORE=*/incomplete/*;*/To sort/*
+      #- SECTIONS=1,2
     volumes:
-      - /volume1/media:/volume1/media:ro       # your library folders
+      - /volume1/media:/volume1/media:ro
 ```
 
-`PREFIXES` is the key setting: Plex and the NAS see the same files under different paths, and the watcher needs the mapping. Check which folder each library uses in Plex (*Settings → Manage → Libraries*) and translate it to the real path on the NAS. Separate several with `;`:
+### 2. Fill in three things
+
+- **`PLEX_TOKEN`**: your server token. [How to find it](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/).
+- **`PLEX_URL`**: the address of Plex as seen from the NAS.
+- **`PREFIXES` and `volumes`**: Plex and the NAS see the same files under different paths, and the watcher needs the mapping as `PATH_IN_PLEX=PATH_ON_THE_NAS`. Check which folder each library uses in Plex (*Settings → Manage → Libraries*) and translate it to the real path on the NAS. Mount those same folders under `volumes`; read-only (`:ro`) is enough.
+
+With several folders, separate them with `;` and mount them all:
 
 ```yaml
-PREFIXES: "/media=/volume1/media;/ssd=/volume3/ssd"
+      - PREFIXES=/media=/volume1/media;/ssd=/volume3/ssd
+    volumes:
+      - /volume1/media:/volume1/media:ro
+      - /volume3/ssd:/volume3/ssd:ro
 ```
 
-Mount all of those folders under `volumes`. Read-only (`:ro`) is enough.
-
-### 4. Start it
+### 3. Start it
 
 ```bash
-docker compose up -d --build
+docker compose up -d
 ```
 
 ```bash
@@ -90,6 +89,8 @@ docker logs -f plex-nfs-watcher
 ```
 
 You should see the watched folders and `status: healthy`. Copy a file into the library and you will see the event and the `OK` of the scan.
+
+The image is published for `amd64`, `arm64`, `arm/v7`, `ppc64le` and `s390x`. To build it yourself, clone the repository and replace the `image:` line with `build: .`.
 
 ## ⚙️ Variables
 

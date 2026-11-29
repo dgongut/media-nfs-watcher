@@ -1,5 +1,8 @@
 # plex-nfs-watcher
 [![](https://badgen.net/badge/icon/github?icon=github&label)](https://github.com/dgongut/plex-nfs-watcher)
+[![](https://badgen.net/badge/icon/docker?icon=docker&label)](https://hub.docker.com/r/dgongut/plex-nfs-watcher)
+[![Docker Pulls](https://badgen.net/docker/pulls/dgongut/plex-nfs-watcher?icon=docker&label=pulls)](https://hub.docker.com/r/dgongut/plex-nfs-watcher/)
+[![Docker Image Size](https://badgen.net/docker/size/dgongut/plex-nfs-watcher?icon=docker&label=image%20size)](https://hub.docker.com/r/dgongut/plex-nfs-watcher/)
 ![Github stars](https://badgen.net/github/stars/dgongut/plex-nfs-watcher?icon=github&label=stars)
 ![Github last-commit](https://img.shields.io/github/last-commit/dgongut/plex-nfs-watcher)
 ![Github license](https://badgen.net/github/license/dgongut/plex-nfs-watcher)
@@ -41,48 +44,44 @@ Plex detecta los ficheros nuevos con inotify, y inotify **no funciona sobre carp
 
 Necesitas Docker en la máquina Linux que tiene físicamente los discos (tu NAS) y que desde ahí se llegue por red a Plex.
 
-### 1. Descarga el proyecto
-
-```bash
-git clone https://github.com/dgongut/plex-nfs-watcher.git
-```
-
-```bash
-cd plex-nfs-watcher
-```
-
-### 2. Pon tu token de Plex
-
-```bash
-cp .env-example .env
-```
-
-Edita `.env` y rellena `PLEX_TOKEN`. [Cómo encontrar tu token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/).
-
-### 3. Ajusta `compose.yaml`
-
-Hay tres cosas que tocar:
+### 1. Copia este `docker-compose.yaml`
 
 ```yaml
+services:
+  plex-nfs-watcher:
+    image: dgongut/plex-nfs-watcher:latest
+    container_name: plex-nfs-watcher
+    restart: unless-stopped
     environment:
-      PLEX_URL: http://192.168.1.10:32400      # dónde está Plex
-      PREFIXES: "/media=/volume1/media"        # ruta en Plex = ruta en este contenedor
+      - TZ=Europe/Madrid
+      - PLEX_TOKEN=
+      - PLEX_URL=http://192.168.1.10:32400
+      - PREFIXES=/media=/volume1/media
+      #- IGNORE=*/incompletos/*;*/Por ordenar/*
+      #- SECTIONS=1,2
     volumes:
-      - /volume1/media:/volume1/media:ro       # las carpetas de tus bibliotecas
+      - /volume1/media:/volume1/media:ro
 ```
 
-`PREFIXES` es la clave: Plex y el NAS ven los mismos ficheros con rutas distintas, y hay que decirle la equivalencia. Mira en Plex qué carpeta tiene cada biblioteca (*Ajustes → Gestionar → Bibliotecas*) y tradúcela a la ruta real del NAS. Si hay varias, sepáralas con `;`:
+### 2. Rellena tres cosas
+
+- **`PLEX_TOKEN`**: el token de tu servidor. [Cómo encontrarlo](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/).
+- **`PLEX_URL`**: la dirección de Plex vista desde el NAS.
+- **`PREFIXES` y `volumes`**: Plex y el NAS ven los mismos ficheros con rutas distintas, y hay que decirle la equivalencia como `RUTA_EN_PLEX=RUTA_EN_EL_NAS`. Mira en Plex qué carpeta tiene cada biblioteca (*Ajustes → Gestionar → Bibliotecas*) y tradúcela a la ruta real del NAS. Monta esas mismas carpetas en `volumes`; con solo lectura (`:ro`) basta.
+
+Si tienes varias carpetas, sepáralas con `;` y monta todas:
 
 ```yaml
-PREFIXES: "/media=/volume1/media;/ssd=/volume3/ssd"
+      - PREFIXES=/media=/volume1/media;/ssd=/volume3/ssd
+    volumes:
+      - /volume1/media:/volume1/media:ro
+      - /volume3/ssd:/volume3/ssd:ro
 ```
 
-Monta en `volumes` todas esas carpetas. Con solo lectura (`:ro`) basta.
-
-### 4. Arranca
+### 3. Arranca
 
 ```bash
-docker compose up -d --build
+docker compose up -d
 ```
 
 ```bash
@@ -90,6 +89,8 @@ docker logs -f plex-nfs-watcher
 ```
 
 Deberías ver las carpetas vigiladas y `status: healthy`. Copia un fichero a la biblioteca y verás el evento y el `OK` del escaneo.
+
+La imagen está publicada para `amd64`, `arm64`, `arm/v7`, `ppc64le` y `s390x`. Si prefieres construirla tú, clona el repositorio y cambia la línea `image:` por `build: .`.
 
 ## ⚙️ Variables
 

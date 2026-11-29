@@ -19,7 +19,7 @@
 
 set -uo pipefail
 
-VERSION="3.1"
+VERSION="3.1.0"
 
 STATUS=/tmp/plex-nfs-watcher.status
 STALE_AFTER=90   # seconds without a heartbeat before --health reports a stall
@@ -140,7 +140,7 @@ log "plex-nfs-watcher ${VERSION} -> ${PLEX_URL} (adds ${DEBOUNCE}s, deletes ${DE
 problem start "starting"
 beat
 
-[ -n "$PLEX_TOKEN" ] || hold "PLEX_TOKEN is not set (see .env-example)"
+[ -n "$PLEX_TOKEN" ] || hold "PLEX_TOKEN is not set"
 
 for v in DEBOUNCE DELETE_DEBOUNCE COOLDOWN REDISCOVER; do
   case "${!v}" in ''|*[!0-9]*) hold "${v}='${!v}' must be a whole number of seconds" ;; esac
