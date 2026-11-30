@@ -118,10 +118,11 @@ Los dos tienen API distinta, así que el escaneo parcial se pide de dos formas:
 
 **Jellyfin** no tiene un endpoint «escanea esta ruta» ni «dame el ítem de esta ruta». El watcher busca por la API de búsqueda el ítem cuyo `Path` coincide **exactamente** con la carpeta más profunda del cambio (la temporada si existe; si no, la serie o la película) y refresca ese ítem. Si no encuentra ninguno —un fichero nuevo de una serie que Jellyfin todavía no conoce— refresca el ítem de la biblioteca, que es lo más parecido a lo que hace Plex con la sección.
 
-Dos detalles medidos en un Jellyfin 12.4 real:
+Tres detalles medidos en un Jellyfin 12.4 real:
 
 - `POST /Library/Media/Updated` (la vía «oficial» de notificar rutas) responde `204` y **no** provoca ningún escaneo. Por eso no se usa.
 - Refrescar el ítem de una serie con `Recursive=true` indexa un episodio nuevo en unos 2 segundos.
+- Si un borrado o un movimiento deja **vacía** una carpeta de biblioteca, Jellyfin registra `Library folder /Videos/X is inaccessible or empty, skipping` y **no** elimina el ítem que apuntaba al fichero. No lo limpia ni el refresco del watcher ni un «Escanear la biblioteca» completo: hay que quitarlo a mano (`DELETE /Items/{id}` o desde la interfaz).
 
 ## ⚙️ Variables
 
@@ -142,7 +143,7 @@ Dos detalles medidos en un Jellyfin 12.4 real:
 | `REDISCOVER` | `600` | Cada cuántos segundos relee las bibliotecas del servidor. |
 | `TZ` | `UTC` | Zona horaria de los logs. |
 
-Ya se ignoran sin configurar nada las carpetas de metadatos y papeleras de Synology y QNAP (`@eaDir`, `#recycle`, `@Recycle`, `#snapshot`, `.@__thumb`) y las descargas a medias (`.part`, `.!qB`, `.tmp`, `.crdownload`).
+Ya se ignoran sin configurar nada las carpetas de metadatos y papeleras de Synology y QNAP (`@eaDir`, `#recycle`, `@Recycle`, `#snapshot`, `.@__thumb`), las descargas a medias (`.part`, `.!qB`, `.tmp`, `.crdownload`) y **cualquier fichero o carpeta oculto**. Los dos servidores ya los saltan, y hay clientes que escriben ahí sus pruebas: dropbot crea y borra un `.NNN.write-test.dropbot-part` cada pocos segundos, y sin esta regla cada borrado pedía un escaneo de la carpeta.
 
 ## 🩺 ¿Está funcionando?
 

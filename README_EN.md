@@ -127,10 +127,11 @@ The image is published for `amd64`, `arm64`, `arm/v7`, `ppc64le` and `s390x`. To
 
 **Jellyfin** has neither a "scan this path" endpoint nor a "give me the item of this path" one. The watcher searches for the item whose `Path` matches **exactly** the deepest folder of the change (the season when it exists, otherwise the show or the movie) and refreshes that item. When nothing matches —a new file of a show Jellyfin does not know yet— it refreshes the library item, which is as close as it gets to what Plex does with a section.
 
-Two things measured against a real Jellyfin 12.4:
+Three things measured against a real Jellyfin 12.4:
 
 - `POST /Library/Media/Updated` (the "official" way to report paths) answers `204` and triggers **no** scan at all. That is why it is not used.
 - Refreshing a show item with `Recursive=true` indexed a new episode in about 2 seconds.
+- When a delete or a move leaves a library folder **empty**, Jellyfin logs `Library folder /Videos/X is inaccessible or empty, skipping` and does **not** remove the item that pointed at the file. Neither the watcher refresh nor a full "Scan media library" clears it: it has to be removed by hand (`DELETE /Items/{id}` or from the UI).
 
 ## ⚙️ Variables
 
@@ -151,7 +152,7 @@ Two things measured against a real Jellyfin 12.4:
 | `REDISCOVER` | `600` | How often the libraries are re-read from the server. |
 | `TZ` | `UTC` | Log timezone. |
 
-Synology and QNAP metadata folders and recycle bins (`@eaDir`, `#recycle`, `@Recycle`, `#snapshot`, `.@__thumb`) and half-finished downloads (`.part`, `.!qB`, `.tmp`, `.crdownload`) are ignored out of the box.
+Synology and QNAP metadata folders and recycle bins (`@eaDir`, `#recycle`, `@Recycle`, `#snapshot`, `.@__thumb`), half-finished downloads (`.part`, `.!qB`, `.tmp`, `.crdownload`) and **any hidden file or folder** are ignored out of the box. Both servers skip hidden paths already, and some clients probe libraries with them: dropbot writes and deletes a `.NNN.write-test.dropbot-part` every few seconds, and without this rule every deletion requested a scan.
 
 ## 🩺 Is it working?
 

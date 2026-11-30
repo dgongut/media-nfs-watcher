@@ -223,6 +223,10 @@ ignore() {
     # downloads in progress
     *.part|*.!qB|*.tmp|*.crdownload|*~) return 0 ;;
   esac
+  # Hidden files and folders: both servers skip them, and download clients
+  # probe the library with dotfiles (dropbot's .NNN.write-test.dropbot-part
+  # made every deletion look like new media)
+  case "/$1" in *"/."?*) return 0 ;; esac
   for pat in "${IGNORE_PATTERNS[@]}"; do
     # shellcheck disable=SC2254  # the pattern is meant to be a glob
     case "$1" in $pat) return 0 ;; esac
