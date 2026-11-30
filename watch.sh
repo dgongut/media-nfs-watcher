@@ -449,35 +449,35 @@ INO_ERR=/tmp/media-nfs-watcher.inotify-err
 
 # ---------------------------------------------------------------- jellyfin ---
 
-# Jellyfin has no "refresh this path" endpoint and no "get item by path"
-# either, so the folder under the library root (a show, an album, a film
-# folder) is resolved to an item: ask the search API and match Path byte for
-# byte. The search is by name, and the folder is often not the name
-# ("Show (2008) [tvdbid-1]" holds the item "Show"), so a second search drops
-# the bracketed parts. Prints the item id (empty when there is no match).
-find_item() {   # library, search term, path
-  curl -s --max-time 30 -G "${URL}/Items" "${AUTH[@]}" \
-      --data-urlencode "ParentId=$1" \
-      --data-urlencode "Recursive=true" \
-      --data-urlencode "SearchTerm=$2" \
-      --data-urlencode "IncludeItemTypes=Folder,Series,Season,Movie,Episode,Video,MusicAlbum,BoxSet" \
-      --data-urlencode "Fields=Path" \
-      --data-urlencode "Limit=200" 2>/dev/null \
-    | jq -r --arg p "$3" 'first(.Items[]? | select(.Path == $p) | .Id)' 2>/dev/null
-}
-
+# Jellyfin and Emby have no "refresh this path" endpoint and no "get item by
+# path" either, so the folder under the library root (a show, an album) is
+# resolved to an item: list the children of the library and match Path byte
+# for byte. Not by name: the item is called whatever the metadata says
+# ("Money Heist (2017)" can hold "La casa de papel"). Films, episodes and
+# tracks are left out, their Path is a file and they would only make the
+# answer huge. Some servers put the library folder itself between the library
+# and its shows: then the search goes one level down. Prints the item id
+# (empty when there is no match).
 resolve_item() {
-  local lib="$1" path="$2" base clean id
-  base="${path##*/}"
-  id=$(find_item "$lib" "$base" "$path")
-  if [ -z "$id" ]; then
-    clean=$(sed -E 's/[[({][^])}]*[])}]//g' <<< "$base")
-    clean="$(trim "$clean")"
-    if [ -n "$clean" ] && [ "$clean" != "$base" ]; then
-      id=$(find_item "$lib" "$clean" "$path")
-    fi
-  fi
-  printf '%s' "$id"
+  local parent="$1" path="$2" hit _
+  for _ in 1 2 3; do
+    hit=$(curl -s --max-time 30 -G "${URL}/Items" "${AUTH[@]}" \
+        --data-urlencode "ParentId=${parent}" \
+        --data-urlencode "Fields=Path" \
+        --data-urlencode "ExcludeItemTypes=Movie,Episode,Video,Audio" \
+        --data-urlencode "EnableImages=false" \
+        --data-urlencode "EnableUserData=false" \
+        --data-urlencode "EnableTotalRecordCount=false" 2>/dev/null \
+      | jq -r --arg p "$path" '
+          first(.Items[]? | select(.Path == $p) | "=" + .Id)
+          // first(.Items[]? | select(.Path != null) | select(.Path as $q | $p | startswith($q + "/")) | ">" + .Id)
+          // empty' 2>/dev/null)
+    case "$hit" in
+      "="*) printf '%s' "${hit#=}"; return 0 ;;
+      ">"*) parent="${hit#>}" ;;
+      *) return 0 ;;
+    esac
+  done
 }
 
 # Ask for a rescan of one path. Runs in the background. Three attempts; if all

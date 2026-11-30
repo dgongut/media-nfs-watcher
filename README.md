@@ -132,7 +132,7 @@ Plex tiene una API y Jellyfin otra, así que el escaneo parcial se pide de dos f
 
 **Plex** acepta la ruta directamente, así que el watcher le pasa la carpeta del título.
 
-**Jellyfin y Emby** no tienen un endpoint «escanea esta ruta» ni «dame el ítem de esta ruta». El watcher busca por la API de búsqueda el ítem cuyo `Path` coincide **exactamente** con la carpeta del cambio (la de la serie o el álbum, directamente bajo la biblioteca) y refresca ese ítem. La búsqueda es por nombre, así que prueba con el nombre de la carpeta y, si no hay suerte, sin lo que va entre paréntesis o corchetes (`Serie (2008) [tvdbid-1]` → `Serie`). Si no encuentra ninguno refresca el ítem de la biblioteca entera: pasa con una serie que el servidor todavía no conoce y con las carpetas de películas, cuyo ítem apunta al fichero de vídeo y no a la carpeta.
+**Jellyfin y Emby** no tienen un endpoint «escanea esta ruta» ni «dame el ítem de esta ruta». El watcher pide los ítems de la biblioteca y refresca aquel cuyo `Path` coincide **exactamente** con la carpeta del cambio (la de la serie o el álbum, directamente bajo la biblioteca). Va por ruta y no por nombre, porque el ítem se llama como digan los metadatos: la carpeta `Money Heist (2017)` puede contener «La casa de papel». Si no encuentra ninguno refresca el ítem de la biblioteca entera: pasa con una serie que el servidor todavía no conoce y con las carpetas de películas, cuyo ítem apunta al fichero de vídeo y no a la carpeta.
 
 Tres detalles medidos en un Jellyfin 12.4 real:
 

@@ -132,7 +132,7 @@ Emby takes the same calls as Jellyfin (Jellyfin started as a fork of Emby), auth
 
 **Plex** takes a path directly, so the watcher hands it the folder of the title.
 
-**Jellyfin and Emby** have neither a "scan this path" endpoint nor a "give me the item of this path" one. The watcher searches for the item whose `Path` matches **exactly** the folder of the change (the show or album folder, right under the library) and refreshes that item. The search goes by name, so it tries the folder name and then the name without anything in parentheses or brackets (`Show (2008) [tvdbid-1]` → `Show`). When nothing matches it refreshes the whole library item: that happens with a show the server does not know yet and with movie folders, whose item points at the video file rather than the folder.
+**Jellyfin and Emby** have neither a "scan this path" endpoint nor a "give me the item of this path" one. The watcher lists the items of the library and refreshes the one whose `Path` matches **exactly** the folder of the change (the show or album folder, right under the library). It goes by path and not by name, because an item is called whatever its metadata says: the folder `Money Heist (2017)` can hold "La casa de papel". When nothing matches it refreshes the whole library item: that happens with a show the server does not know yet and with movie folders, whose item points at the video file rather than the folder.
 
 Three things measured against a real Jellyfin 12.4:
 
