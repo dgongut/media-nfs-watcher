@@ -28,7 +28,7 @@
 
 set -uo pipefail
 
-VERSION="3.3.0"
+VERSION="3.4.0"
 
 STATUS=/tmp/media-nfs-watcher.status
 STALE_AFTER=90   # seconds without a heartbeat before --health reports a stall
@@ -182,6 +182,8 @@ esac
 DEBOUNCE="${DEBOUNCE:-20}"               # wait after an add before scanning
 DELETE_DEBOUNCE="${DELETE_DEBOUNCE:-5}"  # wait after a delete before scanning
 COOLDOWN="${COOLDOWN:-60}"               # min seconds between scans of one path
+MOVE_GAP="${MOVE_GAP:-30}"               # head start of an add scan over a delete scan
+MOVE_HOLD_MAX=900                        # a delete scan never waits longer than this
 REDISCOVER="${REDISCOVER:-600}"          # seconds between library re-reads
 RETRY_EVERY=60                           # re-read / retry pace while unhealthy
 
@@ -208,7 +210,7 @@ log "media-nfs-watcher ${VERSION} (${BACKEND}) -> ${URL} (adds ${DEBOUNCE}s, del
 problem start "starting"
 beat
 
-for v in DEBOUNCE DELETE_DEBOUNCE COOLDOWN REDISCOVER; do
+for v in DEBOUNCE DELETE_DEBOUNCE COOLDOWN MOVE_GAP REDISCOVER; do
   case "${!v}" in ''|*[!0-9]*) hold "${v}='${!v}' must be a whole number of seconds" ;; esac
 done
 
@@ -523,6 +525,13 @@ trigger() {
 # -------------------------------------------------------------------- queue ---
 
 declare -A DUE=() LAST=() INODE=()
+# A move is a delete in one folder and an add in another. If the old folder is
+# scanned first the server drops the item and the file comes back as a new one
+# (new "added" date, lost play state). So the scan of a delete waits until the
+# adds of its library have been scanned and had MOVE_GAP seconds to finish:
+# the server then finds the file in its new place while it still knows the old
+# one, and just updates the path.
+declare -A KIND=() HELD=() ADDED=()   # KIND/HELD by queue key, ADDED by library
 
 # The kernel dropped events (fs.inotify.max_queued_events): rescan every root.
 scan_all() {
@@ -555,9 +564,22 @@ collect_scan_results() {
 
 fire_due() {
   local k lib path delay
+  local -A adds=()
+  for k in "${!DUE[@]}"; do
+    [ "${KIND[$k]:-add}" = "delete" ] || adds["${k%%|*}"]=1
+  done
   for k in "${!DUE[@]}"; do
     [ "$NOW" -ge "${DUE[$k]}" ] || continue
     lib="${k%%|*}"; path="${k#*|}"
+    if [ "${KIND[$k]:-add}" = "delete" ] && [ $(( NOW - ${HELD[$k]:-$NOW} )) -lt "$MOVE_HOLD_MAX" ]; then
+      if [ -n "${adds[$lib]:-}" ] || [ $(( NOW - ${ADDED[$lib]:-0} )) -lt "$MOVE_GAP" ]; then
+        if [ -z "${HELD[$k]:-}" ]; then
+          HELD[$k]=$NOW
+          log "move: holding the delete scan of ${k} until the adds of library ${lib} are scanned"
+        fi
+        continue
+      fi
+    fi
     if [ $(( NOW - ${LAST[$k]:-0} )) -lt "$COOLDOWN" ]; then
       # inside the cooldown we postpone instead of dropping the event
       delay=$(( ${LAST[$k]} + COOLDOWN - NOW ))
@@ -566,7 +588,8 @@ fire_due() {
       continue
     fi
     LAST[$k]=$NOW
-    unset 'DUE[$k]'
+    [ "${KIND[$k]:-add}" = "delete" ] || ADDED[$lib]=$NOW
+    unset 'DUE[$k]' 'KIND[$k]' 'HELD[$k]'
     trigger "$lib" "$path" &
   done
 }
@@ -579,7 +602,7 @@ purge_due() {
     for row in "${ROOTS[@]}"; do
       [ "${row##*|}" = "${k%%|*}" ] && { known=1; break; }
     done
-    [ "$known" = "1" ] || unset 'DUE[$k]'
+    [ "$known" = "1" ] || unset 'DUE[$k]' 'KIND[$k]' 'HELD[$k]'
   done
 }
 
@@ -694,6 +717,9 @@ while :; do
         now
         for dest in "${DESTS[@]}"; do
           DUE["$dest"]=$(( NOW + wait_for ))
+          # an add already queued for the same folder wins: one scan sees both
+          if [ "$action" = "add" ]; then KIND["$dest"]=add
+          elif [ "${KIND[$dest]:-}" != "add" ]; then KIND["$dest"]=delete; fi
           log "ev ${ev} ${path}  ->  queued ${dest%%|*} ${dest#*|} (in ${wait_for}s)"
         done
       fi

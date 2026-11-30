@@ -117,7 +117,7 @@ docker compose up -d
 docker logs -f media-nfs-watcher
 ```
 
-You should see `media-nfs-watcher 3.3.0 (plex) -> http://…`, the watched folders and `status: healthy`. Drop a file into the library and you will see the event and the `OK` of the scan.
+You should see `media-nfs-watcher 3.4.0 (plex) -> http://…`, the watched folders and `status: healthy`. Drop a file into the library and you will see the event and the `OK` of the scan.
 
 The image is published for `amd64`, `arm64`, `arm/v7`, `ppc64le` and `s390x`. To build it yourself, clone the repository and replace `image:` with `build: .`.
 
@@ -156,6 +156,7 @@ Three things measured against a real Jellyfin 12.4:
 | `DEBOUNCE` | `20` | Seconds to wait after an add, to batch copies. |
 | `DELETE_DEBOUNCE` | `5` | Same after a delete. |
 | `COOLDOWN` | `60` | Minimum seconds between two scans of the same folder. |
+| `MOVE_GAP` | `30` | When something is moved between folders, head start in seconds of the destination scan over the source scan, so the server sees a move and not a new item. |
 | `REDISCOVER` | `600` | How often the libraries are re-read from the server. |
 | `TZ` | `UTC` | Log timezone. |
 
