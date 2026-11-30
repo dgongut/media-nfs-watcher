@@ -1,27 +1,33 @@
 #!/usr/bin/env bash
-# plex-nfs-watcher — trigger Plex partial library scans from inotify events.
+# media-nfs-watcher — trigger Plex or Jellyfin library scans from inotify events.
 #
-# Plex only notices new media on local disks through inotify. On NFS/SMB/CIFS
-# mounts (or bind-mounted remote shares inside Docker) inotify never fires, so
-# new files sit there until the next scheduled scan. This watcher runs on the
-# machine that owns the disks and asks Plex to refresh just the changed path.
+# Plex and Jellyfin only notice new media on local disks through inotify. On
+# NFS/SMB/CIFS mounts (or bind-mounted remote shares inside Docker) inotify
+# never fires, so new files sit there until the next scheduled scan. This
+# watcher runs on the machine that owns the disks and asks the media server to
+# refresh just the changed path.
+#
+# Both servers speak a different API, so the script picks a backend:
+#   SERVER=plex      (PLEX_URL, PLEX_TOKEN)
+#   SERVER=jellyfin  (JF_URL, JF_TOKEN)
+#   SERVER=auto      default: whatever token is set
 #
 # Design notes:
 #   * never die on a problem a restart cannot fix: stay up, keep the queue,
 #     keep retrying, and report the reason through the Docker healthcheck
 #     (`watch.sh --health`), so `docker ps` shows "unhealthy" and
 #     `docker inspect` shows why;
-#   * partial scans only (refresh?path=...), never a full library scan unless
-#     the kernel tells us events were dropped (OVERFLOW);
-#   * libraries and their paths are read from the Plex API, not hardcoded.
+#   * partial scans only (one folder, one show), never a full library scan
+#     unless the kernel tells us events were dropped (OVERFLOW);
+#   * libraries and their paths are read from the server API, not hardcoded.
 #
 # Licensed MIT.
 
 set -uo pipefail
 
-VERSION="3.1.0"
+VERSION="3.2.0"
 
-STATUS=/tmp/plex-nfs-watcher.status
+STATUS=/tmp/media-nfs-watcher.status
 STALE_AFTER=90   # seconds without a heartbeat before --health reports a stall
 
 # ------------------------------------------------------------- healthcheck ---
@@ -58,7 +64,7 @@ trim() {
 
 # ------------------------------------------------------------------ status ---
 
-declare -A PROBLEM=()   # start|config|plex|inotify|scan -> human reason
+declare -A PROBLEM=()   # start|config|server|inotify|scan -> human reason
 LAST_STATE=""
 LAST_BEAT=0
 
@@ -68,7 +74,7 @@ solved()  { unset "PROBLEM[$1]"; }
 # Write the status file when the state changes, and every 15s as a heartbeat.
 beat() {
   local state="" k
-  for k in start config plex inotify scan; do
+  for k in start config server inotify scan; do
     [ -n "${PROBLEM[$k]:-}" ] && state+="${state:+; }${PROBLEM[$k]}"
   done
   [ -n "$state" ] || state="ok"
@@ -107,11 +113,55 @@ trap 'log "stopping"; stop_inotify; exit 0' TERM INT
 
 # ---------------------------------------------------------------- settings ---
 
+SERVER="${SERVER:-auto}"
+SERVER="${SERVER,,}"
+
 PLEX_HOST="${PLEX_HOST:-127.0.0.1}"
 PLEX_PORT="${PLEX_PORT:-32400}"
 PLEX_URL="${PLEX_URL:-http://${PLEX_HOST}:${PLEX_PORT}}"
 PLEX_URL="${PLEX_URL%/}"
 PLEX_TOKEN="${PLEX_TOKEN:-}"
+
+JF_HOST="${JF_HOST:-${JELLYFIN_HOST:-127.0.0.1}}"
+JF_PORT="${JF_PORT:-${JELLYFIN_PORT:-8096}}"
+JF_URL="${JF_URL:-${JELLYFIN_URL:-http://${JF_HOST}:${JF_PORT}}}"
+JF_URL="${JF_URL%/}"
+JF_TOKEN="${JF_TOKEN:-${JELLYFIN_TOKEN:-${JELLYFIN_API_KEY:-}}}"
+
+case "$SERVER" in
+  plex) BACKEND=plex ;;
+  jellyfin)
+    if [ -z "$JF_TOKEN" ] && [ -n "$PLEX_TOKEN" ]; then
+      hold "SERVER=jellyfin but only PLEX_TOKEN is set: give me JF_TOKEN (Jellyfin API key)"
+    fi
+    BACKEND=jellyfin ;;
+  auto)
+    if [ -n "$PLEX_TOKEN" ] && [ -n "$JF_TOKEN" ]; then
+      hold "both PLEX_TOKEN and JF_TOKEN are set: choose with SERVER=plex or SERVER=jellyfin"
+    elif [ -n "$PLEX_TOKEN" ]; then BACKEND=plex
+    elif [ -n "$JF_TOKEN" ]; then BACKEND=jellyfin
+    else
+      hold "set PLEX_TOKEN (plex) or JF_TOKEN (jellyfin)"
+    fi ;;
+  *) hold "SERVER='${SERVER}' is not valid: use auto, plex or jellyfin" ;;
+esac
+
+# Both servers are asked for JSON, through different auth headers.
+if [ "$BACKEND" = "plex" ]; then
+  AUTH=(-H "Accept: application/json" -H "X-Plex-Token: ${PLEX_TOKEN}")
+  URL="$PLEX_URL"
+  LIBRARIES_ENDPOINT=/library/sections
+  TOKEN_NAME=PLEX_TOKEN
+else
+  # Older Jellyfin releases only know X-Emby-Token; sending both keeps one
+  # image working from 10.8 to 12.x.
+  AUTH=(-H "Accept: application/json"
+        -H "Authorization: MediaBrowser Token=\"${JF_TOKEN}\""
+        -H "X-Emby-Token: ${JF_TOKEN}")
+  URL="$JF_URL"
+  LIBRARIES_ENDPOINT=/Library/VirtualFolders
+  TOKEN_NAME=JF_TOKEN
+fi
 
 DEBOUNCE="${DEBOUNCE:-20}"               # wait after an add before scanning
 DELETE_DEBOUNCE="${DELETE_DEBOUNCE:-5}"  # wait after a delete before scanning
@@ -119,13 +169,15 @@ COOLDOWN="${COOLDOWN:-60}"               # min seconds between scans of one path
 REDISCOVER="${REDISCOVER:-600}"          # seconds between library re-reads
 RETRY_EVERY=60                           # re-read / retry pace while unhealthy
 
-# Path translation, because Plex and this container see the same media through
-# different mount points: "PLEX_PATH=LOCAL_PATH;PLEX_PATH2=LOCAL_PATH2".
-# Example: "/ssd=/volume3/BIBLIOTECA SSD;/media=/volume1/BIBLIOTECA"
-# A Plex path that matches no entry is used as is.
+# Path translation, because the server and this container see the same media
+# through different mount points: "SERVER_PATH=LOCAL_PATH;SERVER_PATH2=LOCAL".
+# Examples: "/ssd=/volume3/BIBLIOTECA SSD;/media=/volume1/BIBLIOTECA"  (Plex)
+#           "/Videos=/volume1/Biblioteca"                             (Jellyfin)
+# A server path that matches no entry is used as is.
 PREFIXES="${PREFIXES:-}"
 
-# Only watch these library section ids ("1,4"). Empty = every library.
+# Only watch these libraries: ids or names, comma separated. Empty = all.
+# Plex uses section ids ("1,4"); Jellyfin accepts ids or names ("Series").
 SECTIONS="${SECTIONS:-}"
 SECTIONS="${SECTIONS//[[:space:]]/}"
 
@@ -136,11 +188,9 @@ IGNORE="${IGNORE:-}"
 # File extensions that trigger a scan (folders and deletions always do).
 EXTENSIONS="${EXTENSIONS:-mkv mk3d mp4 avi m4v mov ts m2ts mts wmv mpg mpeg iso img vob flv webm ogm rmvb 3gp strm srt sub idx ass ssa vtt smi mp3 flac m4a m4b ogg opus wav aac wma aiff ape dsf}"
 
-log "plex-nfs-watcher ${VERSION} -> ${PLEX_URL} (adds ${DEBOUNCE}s, deletes ${DELETE_DEBOUNCE}s, cooldown ${COOLDOWN}s)"
+log "media-nfs-watcher ${VERSION} (${BACKEND}) -> ${URL} (adds ${DEBOUNCE}s, deletes ${DELETE_DEBOUNCE}s, cooldown ${COOLDOWN}s)"
 problem start "starting"
 beat
-
-[ -n "$PLEX_TOKEN" ] || hold "PLEX_TOKEN is not set"
 
 for v in DEBOUNCE DELETE_DEBOUNCE COOLDOWN REDISCOVER; do
   case "${!v}" in ''|*[!0-9]*) hold "${v}='${!v}' must be a whole number of seconds" ;; esac
@@ -180,90 +230,133 @@ ignore() {
   return 1
 }
 
-# Parse PREFIXES into PREFIX_MAP ("length|plex|local"), longest Plex prefix
-# first so that /media/EXTRA wins over /media.
+# Parse PREFIXES into PREFIX_MAP ("length|server|local"), longest server
+# prefix first so that /media/EXTRA wins over /media.
 declare -a PREFIX_MAP=()
 
 parse_prefixes() {
-  local item plex local_path
+  local item remote local_path
   local -a items=()
   [ -n "$PREFIXES" ] || return 0
   IFS=';' read -r -a items <<< "$PREFIXES"
   for item in "${items[@]}"; do
     item="$(trim "$item")"
     [ -n "$item" ] || continue
-    plex="${item%%=*}"
+    remote="${item%%=*}"
     local_path="${item#*=}"
-    if [ "$plex" = "$item" ] || [ -z "$local_path" ]; then
-      hold "PREFIXES entry '${item}' is not of the form PLEX_PATH=LOCAL_PATH"
+    if [ "$remote" = "$item" ] || [ -z "$local_path" ]; then
+      hold "PREFIXES entry '${item}' is not of the form SERVER_PATH=LOCAL_PATH"
     fi
-    case "$plex" in /*) ;; *) hold "PREFIXES: '${plex}' must be an absolute path" ;; esac
+    case "$remote" in /*) ;; *) hold "PREFIXES: '${remote}' must be an absolute path" ;; esac
     case "$local_path" in /*) ;; *) hold "PREFIXES: '${local_path}' must be an absolute path" ;; esac
-    plex="${plex%/}"; local_path="${local_path%/}"
-    PREFIX_MAP+=("${#plex}|${plex}|${local_path}")
+    remote="${remote%/}"; local_path="${local_path%/}"
+    PREFIX_MAP+=("${#remote}|${remote}|${local_path}")
   done
   if [ "${#PREFIX_MAP[@]}" -gt 1 ]; then
     mapfile -t PREFIX_MAP < <(printf '%s\n' "${PREFIX_MAP[@]}" | sort -t'|' -k1,1nr)
   fi
 }
 
-# Plex path -> local path, in LOCAL. Identity when no prefix matches.
-plex_to_local() {
-  local plex="$1" row rest pre nas
+# Server path -> local path, in LOCAL. Identity when no prefix matches.
+remote_to_local() {
+  local remote="$1" row rest pre nas
   for row in "${PREFIX_MAP[@]}"; do
     rest="${row#*|}"; pre="${rest%%|*}"; nas="${rest#*|}"
-    case "$plex" in
-      "$pre"|"$pre"/*) LOCAL="${nas}${plex#"$pre"}"; return 0 ;;
+    case "$remote" in
+      "$pre"|"$pre"/*) LOCAL="${nas}${remote#"$pre"}"; return 0 ;;
     esac
   done
-  LOCAL="$plex"
+  LOCAL="$remote"
 }
 
-# Read the libraries from Plex into ROOTS ("local_root|plex_root|section").
-# Never exits: records what is wrong in PROBLEM and keeps the previous ROOTS
-# when Plex cannot be asked. Sets CHANGED=1 when the set of paths changed.
+# library_wanted ID TITLE -> 0 when the library must be watched (SECTIONS
+# empty, or matching by id or by name).
+library_wanted() {
+  [ -n "$SECTIONS" ] || return 0
+  case ",${SECTIONS}," in
+    *",$1,"*|*",$2,"*) return 0 ;;
+  esac
+  return 1
+}
+
+# Read the libraries from the server into ROOTS
+# ("local_root|server_root|library"). Never exits: records what is wrong in
+# PROBLEM and keeps the previous ROOTS when the server cannot be asked. Sets
+# CHANGED=1 when the set of paths changed.
 declare -a ROOTS=()
+declare -A LIB_ROOT=()   # Jellyfin library id -> root path (for item lookups)
 SIGNATURE="-"
 CHANGED=0
 
-discover() {
-  local out rc code json key plex title n=0 missing="" new_sig
-  local -a NEW=()
+declare -a NEW=()
+MISSING=""
+COUNT=0
 
-  out=$(curl -s --max-time 30 -H "Accept: application/json" \
-      -H "X-Plex-Token: ${PLEX_TOKEN}" -w '\n%{http_code}' \
-      "${PLEX_URL}/library/sections" 2>/dev/null); rc=$?
-  code="${out##*$'\n'}"; json="${out%$'\n'*}"
-  if [ "$rc" -ne 0 ] || [ "$code" = "000" ]; then
-    problem plex "cannot reach Plex at ${PLEX_URL} (curl exit ${rc})"; return 1
-  elif [ "$code" = "401" ]; then
-    problem plex "Plex rejected PLEX_TOKEN (http 401)"; return 1
-  elif [ "$code" != "200" ]; then
-    problem plex "Plex answered http ${code} to /library/sections"; return 1
-  elif ! jq -e '.MediaContainer' >/dev/null 2>&1 <<< "$json"; then
-    problem plex "unexpected answer from ${PLEX_URL}/library/sections (is it a Plex server?)"; return 1
+# One library folder: translate the server path, check that it exists in this
+# container, keep it. Shared by both backends.
+add_root() {
+  local id="$1" remote="$2" title="$3"
+  library_wanted "$id" "$title" || return 0
+  remote="${remote%/}"
+  remote_to_local "$remote"
+  if [ ! -d "$LOCAL" ]; then
+    MISSING+="${MISSING:+, }'${title}' (${id}): ${BACKEND} path '${remote}' should be '${LOCAL}' here"
+    return 0
   fi
-  solved plex
+  NEW+=("${LOCAL}|${remote}|${id}")
+  COUNT=$((COUNT + 1))
+  return 0
+}
 
-  while IFS=$'\t' read -r key plex title; do
-    [ -n "$key" ] && [ -n "$plex" ] || continue
-    if [ -n "$SECTIONS" ]; then
-      case ",${SECTIONS}," in *",${key},"*) ;; *) continue ;; esac
-    fi
-    plex="${plex%/}"
-    plex_to_local "$plex"
-    if [ ! -d "$LOCAL" ]; then
-      missing+="${missing:+, }'${title}' (section ${key}): Plex path '${plex}' should be '${LOCAL}' here"
-      continue
-    fi
-    NEW+=("${LOCAL}|${plex}|${key}")
-    n=$((n + 1))
-  done < <(jq -r '.MediaContainer.Directory[]? | .key as $k | .title as $t | .Location[]? | [$k, .path, $t] | @tsv' <<< "$json")
+# Shared HTTP plumbing. Body ends up in REPLY, http code in CODE.
+api_get() {   # url
+  local out rc
+  out=$(curl -s --max-time 30 "${AUTH[@]}" -w '\n%{http_code}' "$1" 2>/dev/null); rc=$?
+  CODE="${out##*$'\n'}"; REPLY="${out%$'\n'*}"
+  [ "$rc" -eq 0 ] && [ "$CODE" != "000" ] && return 0
+  CODE="000"
+  return 1
+}
 
-  if [ -n "$missing" ]; then
-    problem config "library folders not found in this container: ${missing}. Check PREFIXES and the volumes"
-  elif [ "$n" -eq 0 ]; then
-    problem config "Plex reports no library to watch${SECTIONS:+ (SECTIONS=${SECTIONS})}"
+discover() {
+  local new_sig row rest
+
+  NEW=(); MISSING=""; COUNT=0
+
+  if ! api_get "${URL}${LIBRARIES_ENDPOINT}"; then
+    problem server "cannot reach ${BACKEND} at ${URL} (no answer to ${LIBRARIES_ENDPOINT})"
+    return 1
+  fi
+  case "$CODE" in
+    200) ;;
+    401|403) problem server "${BACKEND} rejected ${TOKEN_NAME} (http ${CODE})"; return 1 ;;
+    *) problem server "${BACKEND} answered http ${CODE} to ${LIBRARIES_ENDPOINT}"; return 1 ;;
+  esac
+
+  if [ "$BACKEND" = "plex" ]; then
+    if ! jq -e '.MediaContainer' >/dev/null 2>&1 <<< "$REPLY"; then
+      problem server "unexpected answer from ${URL}${LIBRARIES_ENDPOINT} (is it a Plex server?)"; return 1
+    fi
+    # section key, title, folder. A section can hold several folders.
+    while IFS=$'\t' read -r key title path; do
+      [ -n "$key" ] && [ -n "$path" ] || continue
+      add_root "$key" "$path" "$title"
+    done < <(jq -r '.MediaContainer.Directory[]? | .key as $k | .title as $t | .Location[]? | [$k, $t, .path] | @tsv' <<< "$REPLY")
+  else
+    if ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "$REPLY"; then
+      problem server "unexpected answer from ${URL}${LIBRARIES_ENDPOINT} (is it a Jellyfin server?)"; return 1
+    fi
+    while IFS=$'\t' read -r id title path; do
+      [ -n "$id" ] && [ -n "$path" ] || continue
+      add_root "$id" "$path" "$title"
+    done < <(jq -r '.[]? | .ItemId as $i | .Name as $t | .Locations[]? | [$i, $t, .] | @tsv' <<< "$REPLY")
+  fi
+  solved server
+
+  if [ -n "$MISSING" ]; then
+    problem config "library folders not found in this container: ${MISSING}. Check PREFIXES and the volumes"
+  elif [ "$COUNT" -eq 0 ]; then
+    problem config "${BACKEND} reports no library to watch${SECTIONS:+ (SECTIONS=${SECTIONS})}"
   else
     solved config
   fi
@@ -273,22 +366,28 @@ discover() {
     ROOTS=("${NEW[@]}")
     SIGNATURE="$new_sig"
     CHANGED=1
-    log "watching ${n} library path(s)"
-    for key in "${ROOTS[@]}"; do log "  ${key%%|*}"; done
+    ITEM_CACHE=()
+    LIB_ROOT=()
+    log "watching ${COUNT} library path(s)"
+    for row in "${ROOTS[@]}"; do
+      rest="${row#*|}"; LIB_ROOT["${rest##*|}"]="${rest%|*}"
+      log "  ${row%%|*}  (library ${rest##*|})"
+    done
   fi
   return 0
 }
 
-# Local path -> DESTS ("section|plex_path"), pointing at the folder directly
-# under the library root so Plex rescans one show/film instead of the whole
-# section. A path can belong to several libraries: all of them are returned.
+# Local path -> DESTS ("library|server_path|local_dir"), pointing at the folder
+# directly under the library root so the server rescans one show/film instead
+# of the whole library. A path can belong to several libraries: all of them are
+# returned.
 declare -a DESTS=()
 
-local_to_plex() {
-  local p="$1" row r plex sec d rel rest
+local_to_remote() {
+  local p="$1" row r rest remote lib d rel
   DESTS=()
   for row in "${ROOTS[@]}"; do
-    r="${row%%|*}"; rest="${row#*|}"; plex="${rest%|*}"; sec="${rest##*|}"
+    r="${row%%|*}"; rest="${row#*|}"; remote="${rest%|*}"; lib="${rest##*|}"
     case "$p" in
       "$r"|"$r"/*)
         d="$p"
@@ -296,40 +395,91 @@ local_to_plex() {
         # after a delete, climb to the closest folder that still exists
         while [ ! -d "$d" ] && [ "$d" != "$r" ] && [ -n "$d" ]; do d="${d%/*}"; done
         rel="${d#"$r"}"; rel="${rel#/}"; rel="${rel%%/*}"
-        if [ -n "$rel" ]; then DESTS+=("${sec}|${plex}/${rel}")
-        else DESTS+=("${sec}|${plex}"); fi ;;
+        if [ -n "$rel" ]; then DESTS+=("${lib}|${remote}/${rel}|${d}")
+        else DESTS+=("${lib}|${remote}|${r}"); fi ;;
     esac
   done
   [ "${#DESTS[@]}" -gt 0 ]
 }
 
-FIFO=/tmp/plex-nfs-watcher.fifo
-RETRIES=/tmp/plex-nfs-watcher.retries
-SCAN_OK=/tmp/plex-nfs-watcher.scan-ok
-SCAN_ERR=/tmp/plex-nfs-watcher.scan-err
-INO_ERR=/tmp/plex-nfs-watcher.inotify-err
+FIFO=/tmp/media-nfs-watcher.fifo
+RETRIES=/tmp/media-nfs-watcher.retries
+SCAN_OK=/tmp/media-nfs-watcher.scan-ok
+SCAN_ERR=/tmp/media-nfs-watcher.scan-err
+INO_ERR=/tmp/media-nfs-watcher.inotify-err
 
-# Ask Plex for a partial scan of one path. Runs in the background. Three
-# attempts; if all fail the request is appended to $RETRIES and requeued by
-# the main loop, so nothing is lost while Plex is down.
+# ---------------------------------------------------------------- jellyfin ---
+
+# Jellyfin has no "refresh this path" endpoint and no "get item by path"
+# either, so a folder is resolved to an item: ask the search API and match the
+# Path byte for byte. Prints the item id (empty when there is no match).
+declare -A ITEM_CACHE=()   # server_path -> item id (within one trigger)
+
+resolve_item() {
+  local lib="$1" path="$2" base id
+  [ "$path" = "${LIB_ROOT[$lib]:-}" ] && { printf '%s' "$lib"; return 0; }
+  if [ -n "${ITEM_CACHE[$path]:-}" ]; then printf '%s' "${ITEM_CACHE[$path]}"; return 0; fi
+  base="${path##*/}"
+  id=$(curl -s --max-time 30 -G "${URL}/Items" "${AUTH[@]}" \
+      --data-urlencode "ParentId=${lib}" \
+      --data-urlencode "Recursive=true" \
+      --data-urlencode "SearchTerm=${base}" \
+      --data-urlencode "IncludeItemTypes=Folder,Series,Season,Movie,Episode,Video,MusicAlbum,BoxSet" \
+      --data-urlencode "Fields=Path" \
+      --data-urlencode "Limit=200" 2>/dev/null \
+    | jq -r --arg p "$path" '.Items[]? | select(.Path == $p) | .Id' 2>/dev/null | head -1)
+  [ -n "$id" ] && ITEM_CACHE["$path"]="$id"
+  printf '%s' "$id"
+}
+
+# Ask for a rescan of one path. Runs in the background. Three attempts; if all
+# fail the request is appended to $RETRIES and requeued by the main loop, so
+# nothing is lost while the server is down.
 trigger() {
-  local sec="$1" path="$2" code attempt
+  local lib="$1" path="$2" target="$1" seg="$2" scope="library" id code attempt
+
+  if [ "$BACKEND" = "jellyfin" ]; then
+    # Deepest existing item first (a season), then the first folder under the
+    # library root (the show or the film folder), then the library itself.
+    while :; do
+      id=$(resolve_item "$lib" "$seg")
+      if [ -n "$id" ]; then target="$id"; scope="item"; break; fi
+      [ "$seg" = "$path" ] || break
+      seg="${path%/*}"
+      [ -n "$seg" ] || break
+    done
+    if [ "$target" = "$lib" ]; then scope="library"; seg="$path"; fi
+  fi
+
   for attempt in 1 2 3; do
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -G \
-        "${PLEX_URL}/library/sections/${sec}/refresh" \
-        --data-urlencode "path=${path}" -H "X-Plex-Token: ${PLEX_TOKEN}" 2>/dev/null)
-    if [ "$code" = "200" ]; then
-      log "OK   sec=${sec} path=${path}"
-      : > "$SCAN_OK"
-      return 0
+    if [ "$BACKEND" = "plex" ]; then
+      code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 -G "${AUTH[@]}" \
+          "${URL}/library/sections/${lib}/refresh" \
+          --data-urlencode "path=${seg}" 2>/dev/null)
+    else
+      code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 -X POST "${AUTH[@]}" \
+          -G "${URL}/Items/${target}/Refresh" \
+          --data-urlencode "Recursive=true" \
+          --data-urlencode "MetadataRefreshMode=Default" \
+          --data-urlencode "ImageRefreshMode=Default" \
+          --data-urlencode "ReplaceAllImages=false" \
+          --data-urlencode "ReplaceAllMetadata=false" 2>/dev/null)
     fi
-    err "scan failed (attempt ${attempt}/3) sec=${sec} path=${path} http=${code:-no_response}"
+    case "$code" in
+      200|202|204)
+        log "OK   ${scope}=${target} path=${seg}"
+        : > "$SCAN_OK"
+        return 0 ;;
+    esac
+    err "scan failed (attempt ${attempt}/3) ${scope}=${target} path=${seg} http=${code:-no_response}"
     [ "$attempt" -lt 3 ] && sleep $(( attempt * 5 ))
   done
   printf 'http %s\n' "${code:-no_response}" > "$SCAN_ERR"
-  printf '%s|%s\n' "$sec" "$path" >> "$RETRIES"
+  printf '%s|%s\n' "$lib" "$path" >> "$RETRIES"
   return 1
 }
+
+# -------------------------------------------------------------------- queue ---
 
 declare -A DUE=() LAST=() INODE=()
 
@@ -359,14 +509,14 @@ collect_scan_results() {
     log "retry scheduled ${line} (in ${RETRY_EVERY}s)"
   done < "$tmp"
   rm -f "$tmp"
-  [ "$n" -gt 0 ] && problem scan "Plex is not accepting scan requests (last answer: $(head -1 "$SCAN_ERR" 2>/dev/null)); queued scans are retried every ${RETRY_EVERY}s"
+  [ "$n" -gt 0 ] && problem scan "${BACKEND} is not accepting scan requests (last answer: $(head -1 "$SCAN_ERR" 2>/dev/null)); queued scans are retried every ${RETRY_EVERY}s"
 }
 
 fire_due() {
-  local k sec path delay
+  local k lib path delay
   for k in "${!DUE[@]}"; do
     [ "$NOW" -ge "${DUE[$k]}" ] || continue
-    sec="${k%%|*}"; path="${k#*|}"
+    lib="${k%%|*}"; path="${k#*|}"
     if [ $(( NOW - ${LAST[$k]:-0} )) -lt "$COOLDOWN" ]; then
       # inside the cooldown we postpone instead of dropping the event
       delay=$(( ${LAST[$k]} + COOLDOWN - NOW ))
@@ -376,11 +526,11 @@ fire_due() {
     fi
     LAST[$k]=$NOW
     unset 'DUE[$k]'
-    trigger "$sec" "$path" &
+    trigger "$lib" "$path" &
   done
 }
 
-# Forget queued scans of libraries that no longer exist in Plex.
+# Forget queued scans of libraries that no longer exist in the server.
 purge_due() {
   local k row known
   for k in "${!DUE[@]}"; do
@@ -444,7 +594,7 @@ start_inotify() {
 supervise_inotify() {
   local msg
   if [ "${#ROOTS[@]}" -eq 0 ]; then
-    solved inotify   # nothing to watch: the config/plex problem says why
+    solved inotify   # nothing to watch: the config/server problem says why
     return 0
   fi
   if [ -n "$INO_PID" ] && kill -0 "$INO_PID" 2>/dev/null; then
@@ -473,7 +623,7 @@ supervise_inotify() {
 # ------------------------------------------------------------------- start ---
 
 parse_prefixes
-[ "${#PREFIX_MAP[@]}" -gt 0 ] || log "no PREFIXES set: library paths are expected to be identical in Plex and in this container"
+[ "${#PREFIX_MAP[@]}" -gt 0 ] || log "no PREFIXES set: library paths are expected to be identical in ${BACKEND} and in this container"
 
 rm -f "$FIFO" "$RETRIES" "$SCAN_OK" "$SCAN_ERR"
 mkfifo "$FIFO" || hold "cannot create ${FIFO}"
@@ -498,12 +648,13 @@ while :; do
         *ISDIR*) ok=1 ;;
         *) [[ "${base,,}" =~ $EXTS_RE ]] && ok=1 ;;
       esac
-      if [ "$ok" = "1" ] && local_to_plex "$path"; then
+      if [ "$ok" = "1" ] && local_to_remote "$path"; then
         if [ "$action" = "delete" ]; then wait_for="$DELETE_DEBOUNCE"; else wait_for="$DEBOUNCE"; fi
         now
         for dest in "${DESTS[@]}"; do
-          DUE["$dest"]=$(( NOW + wait_for ))
-          log "ev ${ev} ${path}  ->  queued ${dest} (in ${wait_for}s)"
+          lib="${dest%%|*}"; rest="${dest#*|}"
+          DUE["${lib}|${rest%|*}"]=$(( NOW + wait_for ))
+          log "ev ${ev} ${path}  ->  queued ${lib} ${rest%|*} (in ${wait_for}s)"
         done
       fi
     fi
@@ -512,9 +663,9 @@ while :; do
   now
 
   # Re-read the libraries: every REDISCOVER seconds when all is well, every
-  # RETRY_EVERY while Plex or the configuration is failing.
+  # RETRY_EVERY while the server or the configuration is failing.
   interval="$REDISCOVER"
-  if [ -n "${PROBLEM[plex]:-}" ] || [ -n "${PROBLEM[config]:-}" ]; then interval="$RETRY_EVERY"; fi
+  if [ -n "${PROBLEM[server]:-}" ] || [ -n "${PROBLEM[config]:-}" ]; then interval="$RETRY_EVERY"; fi
   if [ $(( NOW - LAST_DISCOVERY )) -ge "$interval" ]; then
     LAST_DISCOVERY=$NOW
     CHANGED=0

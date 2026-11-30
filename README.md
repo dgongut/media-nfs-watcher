@@ -1,4 +1,4 @@
-# plex-nfs-watcher
+# media-nfs-watcher
 [![](https://badgen.net/badge/icon/github?icon=github&label)](https://github.com/dgongut/plex-nfs-watcher)
 [![](https://badgen.net/badge/icon/docker?icon=docker&label)](https://hub.docker.com/r/dgongut/plex-nfs-watcher)
 [![Docker Pulls](https://badgen.net/docker/pulls/dgongut/plex-nfs-watcher?icon=docker&label=pulls)](https://hub.docker.com/r/dgongut/plex-nfs-watcher/)
@@ -13,61 +13,75 @@
   <a href="./README_EN.md">ReadMe in English</a>
 </h3>
 
-> Que Plex se entere al momento de lo que añades a tu biblioteca cuando la tiene montada por NFS o SMB.
+> Que **Plex** o **Jellyfin** se enteren al momento de lo que añades a tu biblioteca cuando la tienen montada por NFS o SMB.
 
 ## El problema
 
-Plex detecta los ficheros nuevos con inotify, y inotify **no funciona sobre carpetas de red**. Si tu Plex lee la biblioteca por NFS, SMB o CIFS desde un NAS, la opción *"Examinar mi biblioteca automáticamente"* no hace nada: lo nuevo no aparece hasta el siguiente escaneo programado o hasta que le das a mano.
+Plex y Jellyfin detectan los ficheros nuevos con inotify, y inotify **no funciona sobre carpetas de red**. Si tu servidor lee la biblioteca por NFS, SMB o CIFS desde un NAS, la opción de escaneo automático no hace nada: lo nuevo no aparece hasta el siguiente escaneo programado o hasta que le das a mano.
 
 ## La solución
 
-`plex-nfs-watcher` es un contenedor diminuto (Alpine + bash) que se ejecuta **en la máquina que tiene los discos**, donde inotify sí funciona. Cuando algo cambia, le pide a Plex por su API que escanee **solo esa carpeta**.
+Un contenedor diminuto (Alpine + bash) que se ejecuta **en la máquina que tiene los discos**, donde inotify sí funciona. Cuando algo cambia, le pide al servidor por su API que escanee **solo esa carpeta**. Habla con Plex y con Jellyfin; eliges con una variable.
 
 ```
-   NAS (discos)                              Servidor Plex
-┌──────────────────────┐                  ┌───────────────────┐
-│ /volume1/media       │ ◄──── NFS ────── │ /media            │
-│        │ inotify     │                  │                   │
-│ plex-nfs-watcher ────┼── "escanea  ───► │ API :32400        │
-│                      │   /media/Peli"   │                   │
-└──────────────────────┘                  └───────────────────┘
+   NAS (discos)                            Servidor Plex o Jellyfin
+┌──────────────────────┐                  ┌────────────────────────┐
+│ /volume1/media       │ ◄──── NFS ────── │ /media                 │
+│        │ inotify     │                  │                        │
+│ media-nfs-watcher ───┼── "escanea  ───► │ API :32400 / :8096     │
+│                      │   /media/Peli"   │                        │
+└──────────────────────┘                  └────────────────────────┘
 ```
 
-- **Escaneos parciales**: refresca la carpeta de la película o serie afectada, nunca la biblioteca entera.
-- **Sin rutas a mano**: lee las bibliotecas y sus carpetas de la API de Plex, y se entera solo si las cambias.
+- **Escaneos parciales**: refresca la carpeta de la película, la serie o la temporada afectada, nunca la biblioteca entera.
+- **Sin rutas a mano**: lee las bibliotecas y sus carpetas de la API, y se entera solo si las cambias.
 - **Altas, borrados, movimientos y hardlinks** (los imports de Sonarr y Radarr).
 - **Agrupa eventos**: una temporada entera copiada genera un escaneo, no cincuenta.
-- **No pierde nada si Plex se cae**: los escaneos se quedan en cola y se reintentan.
+- **No pierde nada si el servidor se cae**: los escaneos se quedan en cola y se reintentan.
 - **Te dice cuándo no funciona y por qué**, con el healthcheck de Docker.
+- **Solo lee**: los volúmenes pueden ir en `:ro`.
+
+## Qué servidor usa
+
+| `SERVER` | Variables | Qué hace |
+|---|---|---|
+| `auto` *(por defecto)* | — | Plex si solo hay `PLEX_TOKEN`, Jellyfin si solo hay `JF_TOKEN`. Con los dos puestos pide que elijas, para no adivinar. |
+| `plex` | `PLEX_TOKEN`, `PLEX_URL` | Plex Media Server. |
+| `jellyfin` | `JF_TOKEN`, `JF_URL` | Jellyfin (10.8 en adelante) y Emby por API compatible. |
+
+Si ya lo tenías montado con Plex, no cambias nada: `PLEX_TOKEN` y `PLEX_URL` siguen siendo las mismas variables.
 
 ## 🚀 Puesta en marcha
 
-Necesitas Docker en la máquina Linux que tiene físicamente los discos (tu NAS) y que desde ahí se llegue por red a Plex.
+Necesitas Docker en la máquina Linux que tiene físicamente los discos (tu NAS) y que desde ahí se llegue por red al servidor.
 
 ### 1. Copia este `docker-compose.yaml`
 
 ```yaml
 services:
-  plex-nfs-watcher:
-    image: dgongut/plex-nfs-watcher:latest
-    container_name: plex-nfs-watcher
+  media-nfs-watcher:
+    image: dgongut/plex-nfs-watcher:latest   # o build: . si lo construyes tú
+    container_name: media-nfs-watcher
     restart: unless-stopped
     environment:
       - TZ=Europe/Madrid
-      - PLEX_TOKEN=
-      - PLEX_URL=http://192.168.1.10:32400
-      - PREFIXES=/media=/volume1/media
+      - SERVER=jellyfin
+      - JF_TOKEN=
+      - JF_URL=http://192.168.1.10:8096
+      - PREFIXES=/Videos=/volume1/Biblioteca
       #- IGNORE=*/incompletos/*;*/Por ordenar/*
-      #- SECTIONS=1,2
+      #- SECTIONS=Series,Peliculas
     volumes:
-      - /volume1/media:/volume1/media:ro
+      - /volume1/Biblioteca:/volume1/Biblioteca:ro
 ```
 
 ### 2. Rellena tres cosas
 
-- **`PLEX_TOKEN`**: el token de tu servidor. [Cómo encontrarlo](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/).
-- **`PLEX_URL`**: la dirección de Plex vista desde el NAS.
-- **`PREFIXES` y `volumes`**: Plex y el NAS ven los mismos ficheros con rutas distintas, y hay que decirle la equivalencia como `RUTA_EN_PLEX=RUTA_EN_EL_NAS`. Mira en Plex qué carpeta tiene cada biblioteca (*Ajustes → Gestionar → Bibliotecas*) y tradúcela a la ruta real del NAS. Monta esas mismas carpetas en `volumes`; con solo lectura (`:ro`) basta.
+- **El token**:
+  - Plex: el token de tu servidor. [Cómo encontrarlo](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/).
+  - Jellyfin: *Panel de administración → API Keys → +*. No es la contraseña de tu usuario.
+- **La URL**: la dirección del servidor vista desde el NAS (`PLEX_URL` o `JF_URL`).
+- **`PREFIXES` y `volumes`**: el servidor y el NAS ven los mismos ficheros con rutas distintas, y hay que decir la equivalencia como `RUTA_EN_EL_SERVIDOR=RUTA_EN_EL_NAS`. Mira qué carpeta tiene cada biblioteca en los ajustes del servidor y tradúcela a la ruta real del NAS. Monta esas mismas carpetas en `volumes`; con solo lectura (`:ro`) basta.
 
 Si tienes varias carpetas, sepáralas con `;` y monta todas:
 
@@ -82,30 +96,50 @@ Si tienes varias carpetas, sepáralas con `;` y monta todas:
 
 ```bash
 docker compose up -d
+docker logs -f media-nfs-watcher
 ```
 
-```bash
-docker logs -f plex-nfs-watcher
-```
-
-Deberías ver las carpetas vigiladas y `status: healthy`. Copia un fichero a la biblioteca y verás el evento y el `OK` del escaneo.
+Deberías ver la línea `media-nfs-watcher 3.2.0 (jellyfin) -> http://…`, las carpetas vigiladas y `status: healthy`. Copia un fichero a la biblioteca y verás el evento y el `OK` del escaneo.
 
 La imagen está publicada para `amd64`, `arm64`, `arm/v7`, `ppc64le` y `s390x`. Si prefieres construirla tú, clona el repositorio y cambia la línea `image:` por `build: .`.
+
+## Cómo escanea cada servidor
+
+Los dos tienen API distinta, así que el escaneo parcial se pide de dos formas:
+
+| | Plex | Jellyfin |
+|---|---|---|
+| Bibliotecas | `GET /library/sections` | `GET /Library/VirtualFolders` |
+| Autenticación | `X-Plex-Token` | `Authorization: MediaBrowser Token="…"` (+ `X-Emby-Token`, para versiones antiguas) |
+| Escaneo parcial | `GET /library/sections/{id}/refresh?path=…` | `POST /Items/{itemId}/Refresh?Recursive=true` |
+| `SECTIONS` | ids de sección: `1,4` | ids o nombres: `Series,Peliculas` |
+
+**Plex** acepta la ruta directamente, así que el watcher le pasa la carpeta del título.
+
+**Jellyfin** no tiene un endpoint «escanea esta ruta» ni «dame el ítem de esta ruta». El watcher busca por la API de búsqueda el ítem cuyo `Path` coincide **exactamente** con la carpeta más profunda del cambio (la temporada si existe; si no, la serie o la película) y refresca ese ítem. Si no encuentra ninguno —un fichero nuevo de una serie que Jellyfin todavía no conoce— refresca el ítem de la biblioteca, que es lo más parecido a lo que hace Plex con la sección.
+
+Dos detalles medidos en un Jellyfin 12.4 real:
+
+- `POST /Library/Media/Updated` (la vía «oficial» de notificar rutas) responde `204` y **no** provoca ningún escaneo. Por eso no se usa.
+- Refrescar el ítem de una serie con `Recursive=true` indexa un episodio nuevo en unos 2 segundos.
 
 ## ⚙️ Variables
 
 | Variable | Por defecto | Qué hace |
 |---|---|---|
-| `PLEX_TOKEN` | *(obligatoria)* | Token de tu servidor Plex. |
-| `PLEX_URL` | `http://127.0.0.1:32400` | Dirección de Plex. También valen `PLEX_HOST` y `PLEX_PORT` por separado. |
-| `PREFIXES` | *(vacío)* | Equivalencias `RUTA_EN_PLEX=RUTA_AQUÍ` separadas por `;`. Sin ella se asume que las rutas son idénticas en ambos lados. |
-| `SECTIONS` | *(todas)* | Ids de las bibliotecas a vigilar, separados por comas (`1,4`). Útil si Plex tiene alguna biblioteca que no está en este NAS. |
+| `SERVER` | `auto` | `auto`, `plex` o `jellyfin`. |
+| `PLEX_TOKEN` | *(obligatoria con Plex)* | Token de Plex. |
+| `PLEX_URL` | `http://127.0.0.1:32400` | Dirección de Plex. También valen `PLEX_HOST` y `PLEX_PORT`. |
+| `JF_TOKEN` | *(obligatoria con Jellyfin)* | Clave de API de Jellyfin (o `JELLYFIN_API_KEY`). |
+| `JF_URL` | `http://127.0.0.1:8096` | Dirección de Jellyfin. También valen `JF_HOST`, `JF_PORT` y los alias `JELLYFIN_URL`, `JELLYFIN_HOST`, `JELLYFIN_PORT`. |
+| `PREFIXES` | *(vacío)* | Equivalencias `RUTA_EN_EL_SERVIDOR=RUTA_AQUÍ` separadas por `;`. Sin ella se asume que las rutas son idénticas en ambos lados. |
+| `SECTIONS` | *(todas)* | Bibliotecas a vigilar: ids de Plex (`1,4`) o ids/nombres de Jellyfin (`Series,Peliculas`). |
 | `IGNORE` | *(vacío)* | Patrones a ignorar, separados por `;`, sobre la ruta completa: `*/incompletos/*;*/Por ordenar/*`. |
 | `EXTENSIONS` | vídeo, audio y subtítulos | Extensiones que disparan un escaneo, separadas por espacios o comas. Las carpetas nuevas y los borrados lo disparan siempre. |
 | `DEBOUNCE` | `20` | Segundos de espera tras un alta antes de escanear, para agrupar copias. |
 | `DELETE_DEBOUNCE` | `5` | Lo mismo tras un borrado. |
 | `COOLDOWN` | `60` | Mínimo de segundos entre dos escaneos de la misma carpeta. |
-| `REDISCOVER` | `600` | Cada cuántos segundos relee las bibliotecas de Plex. |
+| `REDISCOVER` | `600` | Cada cuántos segundos relee las bibliotecas del servidor. |
 | `TZ` | `UTC` | Zona horaria de los logs. |
 
 Ya se ignoran sin configurar nada las carpetas de metadatos y papeleras de Synology y QNAP (`@eaDir`, `#recycle`, `@Recycle`, `#snapshot`, `.@__thumb`) y las descargas a medias (`.part`, `.!qB`, `.tmp`, `.crdownload`).
@@ -115,25 +149,22 @@ Ya se ignoran sin configurar nada las carpetas de metadatos y papeleras de Synol
 El contenedor **no se cae ni se reinicia en bucle cuando algo va mal**: se queda arriba, marcado como `unhealthy`, reintentando, y vuelve a `healthy` solo cuando se arregla.
 
 ```bash
-docker ps --filter name=plex-nfs-watcher
-```
-
-Para ver el motivo:
-
-```bash
-docker exec plex-nfs-watcher watch.sh --health
+docker ps --filter name=media-nfs-watcher
+docker exec media-nfs-watcher watch.sh --health
 ```
 
 | Mensaje | Qué pasa |
 |---|---|
 | `ok` | Todo en orden. |
-| `cannot reach Plex at ...` | Plex está apagado o `PLEX_URL` está mal. Reintenta cada minuto. |
-| `Plex rejected PLEX_TOKEN (http 401)` | El token no es válido. |
-| `library folders not found in this container: ...` | Falta una equivalencia en `PREFIXES` o un volumen en `compose.yaml`. El mensaje dice qué ruta esperaba. El resto de bibliotecas se siguen vigilando. |
-| `Plex is not accepting scan requests ...` | Plex responde con error a los escaneos. Siguen en cola y se reintentan. |
-| `inotifywait is not running: ... upper limit on inotify watches ...` | Hay que subir el límite de inotify (ver abajo). |
-| `setting up inotify watches ...` | Está arrancando. En bibliotecas grandes tarda un poco. |
-| `main loop stalled ...` | El proceso se ha quedado colgado. Reinicia el contenedor. |
+| `set PLEX_TOKEN (plex) or JF_TOKEN (jellyfin)` | No hay token: no sabe con quién hablar. |
+| `both PLEX_TOKEN and JF_TOKEN are set: choose with SERVER=…` | Tienes los dos puestos; elige uno. |
+| `cannot reach plex/jellyfin at …` | El servidor está apagado o la URL está mal. Reintenta cada minuto. |
+| `plex rejected PLEX_TOKEN (http 401)` / `jellyfin rejected JF_TOKEN (http 401)` | Token no válido. |
+| `library folders not found in this container: …` | Falta una equivalencia en `PREFIXES` o un volumen en `compose.yaml`. El mensaje dice qué ruta esperaba. El resto de bibliotecas se siguen vigilando. |
+| `plex is not accepting scan requests …` | El servidor responde con error a los escaneos. Siguen en cola y se reintentan. |
+| `inotifywait is not running: … upper limit on inotify watches …` | Hay que subir el límite de inotify (ver abajo). |
+| `setting up inotify watches …` | Está arrancando. En bibliotecas grandes tarda un poco. |
+| `main loop stalled …` | El proceso se ha quedado colgado. Reinicia el contenedor. |
 
 Docker por sí solo no avisa de un `unhealthy`: usa algo que lo vigile, como [Uptime Kuma](https://github.com/louislam/uptime-kuma) o [Docker-Controller-Bot](https://github.com/dgongut/docker-controller-bot).
 
@@ -155,11 +186,15 @@ Ese cambio se pierde al reiniciar. En Linux normal, añádelo a `/etc/sysctl.con
 
 ## ❓ Dudas frecuentes
 
-**¿Puedo ejecutarlo en la máquina de Plex?** No serviría: ahí la biblioteca es una carpeta de red y inotify no ve nada. Tiene que estar donde están los discos.
+**¿Puedo ejecutarlo en la máquina del servidor?** No serviría: ahí la biblioteca es una carpeta de red y inotify no ve nada. Tiene que estar donde están los discos. Medido: un fichero creado en el NAS no generó **ningún** evento en el cliente NFS en 20 segundos.
 
-**¿Y si Plex y los discos están en la misma máquina?** Entonces no lo necesitas, Plex ya los detecta. La excepción es Plex en Docker con la biblioteca en un montaje que no propaga eventos.
+**¿Y si el servidor y los discos están en la misma máquina?** Entonces no lo necesitas, ya los detecta. La excepción es el servidor en Docker con la biblioteca en un montaje que no propaga eventos.
 
-**¿Modifica algo de mi biblioteca?** No. Solo lee (el volumen puede ir en `:ro`) y llama a la API de Plex para pedir escaneos.
+**¿Jellyfin no tiene ya «monitorización en tiempo real»?** Sí, pero usa inotify: sobre NFS o SMB no recibe nada, exactamente igual que Plex.
+
+**¿Puedo vigilar Plex y Jellyfin a la vez?** Un contenedor por servidor, con el mismo volumen montado y `SERVER` distinto en cada uno. Es más limpio que meter dos backends en un proceso, y `SECTIONS` permite repartir bibliotecas.
+
+**¿Modifica algo de mi biblioteca?** No. Solo lee (el volumen puede ir en `:ro`) y llama a la API para pedir escaneos. En Jellyfin el refresco va con `MetadataRefreshMode=Default` y sin reemplazar metadatos ni imágenes.
 
 **Copio un fichero grande y escanea dos veces.** Es intencionado: uno al crearse y otro al terminar de copiarse. El primero hace falta porque los hardlinks no generan ningún otro evento.
 

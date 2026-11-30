@@ -1,4 +1,4 @@
-# plex-nfs-watcher
+# media-nfs-watcher
 [![](https://badgen.net/badge/icon/github?icon=github&label)](https://github.com/dgongut/plex-nfs-watcher)
 [![](https://badgen.net/badge/icon/docker?icon=docker&label)](https://hub.docker.com/r/dgongut/plex-nfs-watcher)
 [![Docker Pulls](https://badgen.net/docker/pulls/dgongut/plex-nfs-watcher?icon=docker&label=pulls)](https://hub.docker.com/r/dgongut/plex-nfs-watcher/)
@@ -13,47 +13,59 @@
   ReadMe in English
 </h3>
 
-> Make Plex notice new media right away when its library lives on an NFS or SMB share.
+> Make **Plex** or **Jellyfin** notice at once what you add to your library when it lives on an NFS or SMB mount.
 
 ## The problem
 
-Plex detects new files through inotify, and inotify **does not work on network shares**. If your Plex reads its library over NFS, SMB or CIFS from a NAS, *"Scan my library automatically"* does nothing: new media only shows up on the next scheduled scan, or when you trigger one by hand.
+Both servers detect new files through inotify, and inotify **does not work over network shares**. If your server reads the library over NFS, SMB or CIFS from a NAS, automatic scanning does nothing: new files sit there until the next scheduled scan or a manual one.
 
 ## The solution
 
-`plex-nfs-watcher` is a tiny container (Alpine + bash) that runs **on the machine that owns the disks**, where inotify does work. When something changes, it asks Plex through its API to scan **just that folder**.
+A tiny container (Alpine + bash) that runs **on the machine that owns the disks**, where inotify does work. When something changes, it asks the server, through its API, to scan **just that folder**. It speaks to Plex and to Jellyfin; you pick with one variable.
 
 ```
-   NAS (disks)                               Plex server
-┌──────────────────────┐                  ┌───────────────────┐
-│ /volume1/media       │ ◄──── NFS ────── │ /media            │
-│        │ inotify     │                  │                   │
-│ plex-nfs-watcher ────┼──── "scan   ───► │ API :32400        │
-│                      │   /media/Film"   │                   │
-└──────────────────────┘                  └───────────────────┘
+   NAS (disks)                           Plex or Jellyfin server
+┌──────────────────────┐                  ┌────────────────────────┐
+│ /volume1/media       │ ◄──── NFS ────── │ /media                 │
+│        │ inotify     │                  │                        │
+│ media-nfs-watcher ───┼── "scan      ───►│ API :32400 / :8096     │
+│                      │   /media/Movie"  │                        │
+└──────────────────────┘                  └────────────────────────┘
 ```
 
-- **Partial scans**: it refreshes the folder of the affected film or show, never the whole library.
-- **No hardcoded paths**: libraries and their folders are read from the Plex API, and changes are picked up on their own.
+- **Partial scans**: it refreshes the folder of the affected movie, show or season, never the whole library.
+- **No paths to write by hand**: libraries and their folders come from the API, and it notices when you change them.
 - **Adds, deletes, moves and hardlinks** (Sonarr and Radarr imports).
-- **Events are grouped**: a whole season copied over means one scan, not fifty.
-- **Nothing is lost while Plex is down**: scans stay queued and are retried.
-- **It tells you when it is not working, and why**, through the Docker healthcheck.
+- **Batches events**: a whole season copied generates one scan, not fifty.
+- **Nothing is lost when the server is down**: scans stay queued and are retried.
+- **Tells you when it is not working and why**, through the Docker healthcheck.
+- **Read-only**: volumes can be mounted `:ro`.
+
+## Which server it talks to
+
+| `SERVER` | Variables | Behaviour |
+|---|---|---|
+| `auto` *(default)* | — | Plex when only `PLEX_TOKEN` is set, Jellyfin when only `JF_TOKEN` is. With both set it asks you to choose instead of guessing. |
+| `plex` | `PLEX_TOKEN`, `PLEX_URL` | Plex Media Server. |
+| `jellyfin` | `JF_TOKEN`, `JF_URL` | Jellyfin (10.8 and newer). |
+
+An existing Plex setup needs no changes: `PLEX_TOKEN` and `PLEX_URL` are the same variables as before.
 
 ## 🚀 Getting started
 
-You need Docker on the Linux machine that physically holds the disks (your NAS), and network access from there to Plex.
+You need Docker on the Linux machine that physically holds the disks (your NAS) and network access from there to the server.
 
 ### 1. Copy this `docker-compose.yaml`
 
 ```yaml
 services:
-  plex-nfs-watcher:
-    image: dgongut/plex-nfs-watcher:latest
-    container_name: plex-nfs-watcher
+  media-nfs-watcher:
+    image: dgongut/plex-nfs-watcher:latest   # or build: . to build it yourself
+    container_name: media-nfs-watcher
     restart: unless-stopped
     environment:
       - TZ=Europe/Madrid
+      - SERVER=plex
       - PLEX_TOKEN=
       - PLEX_URL=http://192.168.1.10:32400
       - PREFIXES=/media=/volume1/media
@@ -63,11 +75,24 @@ services:
       - /volume1/media:/volume1/media:ro
 ```
 
+For Jellyfin, change three lines:
+
+```yaml
+      - SERVER=jellyfin
+      - JF_TOKEN=
+      - JF_URL=http://192.168.1.10:8096
+      - PREFIXES=/Videos=/volume1/Biblioteca
+    volumes:
+      - /volume1/Biblioteca:/volume1/Biblioteca:ro
+```
+
 ### 2. Fill in three things
 
-- **`PLEX_TOKEN`**: your server token. [How to find it](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/).
-- **`PLEX_URL`**: the address of Plex as seen from the NAS.
-- **`PREFIXES` and `volumes`**: Plex and the NAS see the same files under different paths, and the watcher needs the mapping as `PATH_IN_PLEX=PATH_ON_THE_NAS`. Check which folder each library uses in Plex (*Settings → Manage → Libraries*) and translate it to the real path on the NAS. Mount those same folders under `volumes`; read-only (`:ro`) is enough.
+- **The token**:
+  - Plex: your server token. [How to find it](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/).
+  - Jellyfin: *Dashboard → API Keys → +*. It is not your user password.
+- **The URL**: the server address as seen from the NAS (`PLEX_URL` or `JF_URL`).
+- **`PREFIXES` and `volumes`**: server and NAS see the same files under different paths, so tell it the equivalence as `SERVER_PATH=LOCAL_PATH`. Look up the folder of each library in the server settings and translate it to the real path on the NAS. Mount those same folders in `volumes`; `:ro` is enough.
 
 With several folders, separate them with `;` and mount them all:
 
@@ -82,86 +107,105 @@ With several folders, separate them with `;` and mount them all:
 
 ```bash
 docker compose up -d
+docker logs -f media-nfs-watcher
 ```
 
-```bash
-docker logs -f plex-nfs-watcher
-```
+You should see `media-nfs-watcher 3.2.0 (plex) -> http://…`, the watched folders and `status: healthy`. Drop a file into the library and you will see the event and the `OK` of the scan.
 
-You should see the watched folders and `status: healthy`. Copy a file into the library and you will see the event and the `OK` of the scan.
+The image is published for `amd64`, `arm64`, `arm/v7`, `ppc64le` and `s390x`. To build it yourself, clone the repository and replace `image:` with `build: .`.
 
-The image is published for `amd64`, `arm64`, `arm/v7`, `ppc64le` and `s390x`. To build it yourself, clone the repository and replace the `image:` line with `build: .`.
+## How each server is asked to scan
+
+| | Plex | Jellyfin |
+|---|---|---|
+| Libraries | `GET /library/sections` | `GET /Library/VirtualFolders` |
+| Auth | `X-Plex-Token` | `Authorization: MediaBrowser Token="…"` (+ `X-Emby-Token` for old releases) |
+| Partial scan | `GET /library/sections/{id}/refresh?path=…` | `POST /Items/{itemId}/Refresh?Recursive=true` |
+| `SECTIONS` | section ids: `1,4` | ids or names: `Series,Movies` |
+
+**Plex** takes a path directly, so the watcher hands it the folder of the title.
+
+**Jellyfin** has neither a "scan this path" endpoint nor a "give me the item of this path" one. The watcher searches for the item whose `Path` matches **exactly** the deepest folder of the change (the season when it exists, otherwise the show or the movie) and refreshes that item. When nothing matches —a new file of a show Jellyfin does not know yet— it refreshes the library item, which is as close as it gets to what Plex does with a section.
+
+Two things measured against a real Jellyfin 12.4:
+
+- `POST /Library/Media/Updated` (the "official" way to report paths) answers `204` and triggers **no** scan at all. That is why it is not used.
+- Refreshing a show item with `Recursive=true` indexed a new episode in about 2 seconds.
 
 ## ⚙️ Variables
 
 | Variable | Default | What it does |
 |---|---|---|
-| `PLEX_TOKEN` | *(required)* | Your Plex server token. |
-| `PLEX_URL` | `http://127.0.0.1:32400` | Where Plex is. `PLEX_HOST` and `PLEX_PORT` also work. |
-| `PREFIXES` | *(empty)* | `PLEX_PATH=PATH_HERE` mappings separated by `;`. Without it, paths are assumed identical on both sides. |
-| `SECTIONS` | *(all)* | Comma-separated ids of the libraries to watch (`1,4`). Useful when Plex has a library that is not on this NAS. |
-| `IGNORE` | *(empty)* | Patterns to ignore, separated by `;`, matched against the full path: `*/incomplete/*;*/To sort/*`. |
-| `EXTENSIONS` | video, audio and subtitles | Extensions that trigger a scan, separated by spaces or commas. New folders and deletions always trigger one. |
-| `DEBOUNCE` | `20` | Seconds to wait after an add before scanning, to group copies. |
-| `DELETE_DEBOUNCE` | `5` | Same, after a delete. |
+| `SERVER` | `auto` | `auto`, `plex` or `jellyfin`. |
+| `PLEX_TOKEN` | *(required for Plex)* | Plex token. |
+| `PLEX_URL` | `http://127.0.0.1:32400` | Plex address. `PLEX_HOST` and `PLEX_PORT` work too. |
+| `JF_TOKEN` | *(required for Jellyfin)* | Jellyfin API key (also `JELLYFIN_API_KEY`). |
+| `JF_URL` | `http://127.0.0.1:8096` | Jellyfin address. `JF_HOST`, `JF_PORT`, `JELLYFIN_URL`, `JELLYFIN_HOST` and `JELLYFIN_PORT` work too. |
+| `PREFIXES` | *(empty)* | `SERVER_PATH=LOCAL_PATH` pairs separated by `;`. Without it, paths are assumed identical on both sides. |
+| `SECTIONS` | *(all)* | Libraries to watch: Plex section ids (`1,4`) or Jellyfin ids/names (`Series,Movies`). |
+| `IGNORE` | *(empty)* | Patterns to ignore, `;` separated, matched against the full path: `*/incomplete/*;*/To sort/*`. |
+| `EXTENSIONS` | video, audio and subtitles | Extensions that trigger a scan. New folders and deletions always do. |
+| `DEBOUNCE` | `20` | Seconds to wait after an add, to batch copies. |
+| `DELETE_DEBOUNCE` | `5` | Same after a delete. |
 | `COOLDOWN` | `60` | Minimum seconds between two scans of the same folder. |
-| `REDISCOVER` | `600` | How often, in seconds, libraries are re-read from Plex. |
-| `TZ` | `UTC` | Time zone of the logs. |
+| `REDISCOVER` | `600` | How often the libraries are re-read from the server. |
+| `TZ` | `UTC` | Log timezone. |
 
-Synology and QNAP metadata folders and recycle bins (`@eaDir`, `#recycle`, `@Recycle`, `#snapshot`, `.@__thumb`) and unfinished downloads (`.part`, `.!qB`, `.tmp`, `.crdownload`) are ignored out of the box.
+Synology and QNAP metadata folders and recycle bins (`@eaDir`, `#recycle`, `@Recycle`, `#snapshot`, `.@__thumb`) and half-finished downloads (`.part`, `.!qB`, `.tmp`, `.crdownload`) are ignored out of the box.
 
 ## 🩺 Is it working?
 
-The container **does not die or restart in a loop when something is wrong**: it stays up, marked `unhealthy`, retrying, and goes back to `healthy` on its own once the cause is fixed.
+The container **does not crash or restart in a loop when something is wrong**: it stays up, marked `unhealthy`, keeps retrying, and goes back to `healthy` on its own once fixed.
 
 ```bash
-docker ps --filter name=plex-nfs-watcher
+docker ps --filter name=media-nfs-watcher
+docker exec media-nfs-watcher watch.sh --health
 ```
 
-To see the reason:
-
-```bash
-docker exec plex-nfs-watcher watch.sh --health
-```
-
-| Message | What is going on |
+| Message | What is happening |
 |---|---|
 | `ok` | All good. |
-| `cannot reach Plex at ...` | Plex is down or `PLEX_URL` is wrong. Retried every minute. |
-| `Plex rejected PLEX_TOKEN (http 401)` | The token is not valid. |
-| `library folders not found in this container: ...` | A `PREFIXES` mapping or a volume in `compose.yaml` is missing. The message says which path was expected. The other libraries are still watched. |
-| `Plex is not accepting scan requests ...` | Plex answers scans with an error. They stay queued and are retried. |
-| `inotifywait is not running: ... upper limit on inotify watches ...` | The inotify limit must be raised (see below). |
-| `setting up inotify watches ...` | Starting up. Large libraries take a while. |
-| `main loop stalled ...` | The process is hung. Restart the container. |
+| `set PLEX_TOKEN (plex) or JF_TOKEN (jellyfin)` | No token: it does not know who to talk to. |
+| `both PLEX_TOKEN and JF_TOKEN are set: choose with SERVER=…` | Both are set; pick one. |
+| `cannot reach plex/jellyfin at …` | Server down or wrong URL. Retried every minute. |
+| `plex rejected PLEX_TOKEN (http 401)` / `jellyfin rejected JF_TOKEN (http 401)` | Invalid token. |
+| `library folders not found in this container: …` | Missing `PREFIXES` entry or volume. The message says which path it expected. The other libraries keep being watched. |
+| `plex is not accepting scan requests …` | The server answers with an error. Requests stay queued and are retried. |
+| `inotifywait is not running: … upper limit on inotify watches …` | Raise the inotify limit (see below). |
+| `setting up inotify watches …` | Starting up; large libraries take a while. |
+| `main loop stalled …` | The process hung. Restart the container. |
 
-Docker does not alert on `unhealthy` by itself: use something that watches it, such as [Uptime Kuma](https://github.com/louislam/uptime-kuma) or [Docker-Controller-Bot](https://github.com/dgongut/docker-controller-bot).
+Docker alone does not notify an `unhealthy` state: use something that watches it, such as [Uptime Kuma](https://github.com/louislam/uptime-kuma) or [Docker-Controller-Bot](https://github.com/dgongut/docker-controller-bot).
 
 ## 📈 inotify limit
 
-inotify uses one watch per folder. If your library has more folders than the system limit, the container says so in its status. Count yours:
+inotify spends one *watch* per folder. If your library has more folders than the system limit, the container will say so in its state. Count them:
 
 ```bash
 find /volume1/media -type d | wc -l
 ```
 
-And raise the limit on the host (not in the container) as root:
+Then raise the limit on the host (not in the container) as root:
 
 ```bash
 sysctl -w fs.inotify.max_user_watches=524288
 ```
 
-That change is lost on reboot. On regular Linux, add it to `/etc/sysctl.conf`; on Synology, create a boot-up triggered task (*Control Panel → Task Scheduler → Triggered Task → Boot-up*, as root) running that same command.
+That change is lost on reboot. On regular Linux add it to `/etc/sysctl.conf`; on Synology create a boot-up triggered task (*Control Panel → Task Scheduler → Triggered Task → Boot-up*, as root) with the same command.
 
 ## ❓ FAQ
 
-**Can I run it on the Plex machine?** It would be useless there: the library is a network share and inotify sees nothing. It has to run where the disks are.
+**Can I run it on the server machine?** It would not help: there the library is a network mount and inotify sees nothing. It has to run where the disks are. Measured: a file created on the NAS produced **no** event on the NFS client in 20 seconds.
 
-**What if Plex and the disks are on the same machine?** Then you do not need it, Plex already detects changes. The exception is Plex in Docker with the library on a mount that does not propagate events.
+**What if the server and the disks are on the same machine?** Then you do not need this; the server already notices. The exception is a server in Docker with a mount that does not propagate events.
 
-**Does it change anything in my library?** No. It only reads (the volume can be `:ro`) and calls the Plex API to request scans.
+**Does Jellyfin not have "real time monitoring" already?** It does, and it uses inotify: over NFS or SMB it receives nothing, exactly like Plex.
 
-**Copying a large file triggers two scans.** That is intended: one when the file is created and one when the copy finishes. The first is needed because hardlinks emit no other event.
+**Can I watch Plex and Jellyfin at once?** One container per server, same volume mounted, different `SERVER` in each. That is cleaner than two backends in one process, and `SECTIONS` lets you split libraries.
+
+**Does it modify my library?** No. It only reads (the volume can be `:ro`) and calls the API to request scans. In Jellyfin the refresh uses `MetadataRefreshMode=Default` and never replaces metadata or images.
+
+**A big file triggers two scans.** On purpose: one when it appears and one when it finishes copying. The first one is needed because hardlinks emit nothing else.
 
 ## License
 
