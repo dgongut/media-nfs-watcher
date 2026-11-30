@@ -1,11 +1,11 @@
 # media-nfs-watcher
-[![](https://badgen.net/badge/icon/github?icon=github&label)](https://github.com/dgongut/plex-nfs-watcher)
-[![](https://badgen.net/badge/icon/docker?icon=docker&label)](https://hub.docker.com/r/dgongut/plex-nfs-watcher)
-[![Docker Pulls](https://badgen.net/docker/pulls/dgongut/plex-nfs-watcher?icon=docker&label=pulls)](https://hub.docker.com/r/dgongut/plex-nfs-watcher/)
-[![Docker Image Size](https://badgen.net/docker/size/dgongut/plex-nfs-watcher?icon=docker&label=image%20size)](https://hub.docker.com/r/dgongut/plex-nfs-watcher/)
-![Github stars](https://badgen.net/github/stars/dgongut/plex-nfs-watcher?icon=github&label=stars)
-![Github last-commit](https://img.shields.io/github/last-commit/dgongut/plex-nfs-watcher)
-![Github license](https://badgen.net/github/license/dgongut/plex-nfs-watcher)
+[![](https://badgen.net/badge/icon/github?icon=github&label)](https://github.com/dgongut/media-nfs-watcher)
+[![](https://badgen.net/badge/icon/docker?icon=docker&label)](https://hub.docker.com/r/dgongut/media-nfs-watcher)
+[![Docker Pulls](https://badgen.net/docker/pulls/dgongut/media-nfs-watcher?icon=docker&label=pulls)](https://hub.docker.com/r/dgongut/media-nfs-watcher/)
+[![Docker Image Size](https://badgen.net/docker/size/dgongut/media-nfs-watcher?icon=docker&label=image%20size)](https://hub.docker.com/r/dgongut/media-nfs-watcher/)
+![Github stars](https://badgen.net/github/stars/dgongut/media-nfs-watcher?icon=github&label=stars)
+![Github last-commit](https://img.shields.io/github/last-commit/dgongut/media-nfs-watcher)
+![Github license](https://badgen.net/github/license/dgongut/media-nfs-watcher)
 
 <h3 align="center">
   ReadMe en Español
@@ -14,6 +14,9 @@
 </h3>
 
 > Que **Plex** o **Jellyfin** se enteren al momento de lo que añades a tu biblioteca cuando la tienen montada por NFS o SMB.
+
+> [!NOTE]
+> Este proyecto se llamaba `plex-nfs-watcher`. Desde la 3.2.0 también habla con Jellyfin y la imagen es `dgongut/media-nfs-watcher`. Si vienes de la anterior, cambia la línea `image:`; las variables son las mismas.
 
 ## El problema
 
@@ -33,7 +36,7 @@ Un contenedor diminuto (Alpine + bash) que se ejecuta **en la máquina que tiene
 └──────────────────────┘                  └────────────────────────┘
 ```
 
-- **Escaneos parciales**: refresca la carpeta de la película, la serie o la temporada afectada, nunca la biblioteca entera.
+- **Escaneos parciales**: refresca la carpeta de la película o la serie afectada en vez de la biblioteca entera.
 - **Sin rutas a mano**: lee las bibliotecas y sus carpetas de la API, y se entera solo si las cambias.
 - **Altas, borrados, movimientos y hardlinks** (los imports de Sonarr y Radarr).
 - **Agrupa eventos**: una temporada entera copiada genera un escaneo, no cincuenta.
@@ -47,7 +50,7 @@ Un contenedor diminuto (Alpine + bash) que se ejecuta **en la máquina que tiene
 |---|---|---|
 | `auto` *(por defecto)* | — | Plex si solo hay `PLEX_TOKEN`, Jellyfin si solo hay `JF_TOKEN`. Con los dos puestos pide que elijas, para no adivinar. |
 | `plex` | `PLEX_TOKEN`, `PLEX_URL` | Plex Media Server. |
-| `jellyfin` | `JF_TOKEN`, `JF_URL` | Jellyfin (10.8 en adelante) y Emby por API compatible. |
+| `jellyfin` | `JF_TOKEN`, `JF_URL` | Jellyfin (10.8 en adelante). |
 
 Si ya lo tenías montado con Plex, no cambias nada: `PLEX_TOKEN` y `PLEX_URL` siguen siendo las mismas variables.
 
@@ -60,17 +63,28 @@ Necesitas Docker en la máquina Linux que tiene físicamente los discos (tu NAS)
 ```yaml
 services:
   media-nfs-watcher:
-    image: dgongut/plex-nfs-watcher:latest   # o build: . si lo construyes tú
+    image: dgongut/media-nfs-watcher:latest   # o build: . si lo construyes tú
     container_name: media-nfs-watcher
     restart: unless-stopped
     environment:
       - TZ=Europe/Madrid
+      - SERVER=plex
+      - PLEX_TOKEN=
+      - PLEX_URL=http://192.168.1.10:32400
+      - PREFIXES=/media=/volume1/media
+      #- IGNORE=*/incompletos/*;*/Por ordenar/*
+      #- SECTIONS=1,2
+    volumes:
+      - /volume1/media:/volume1/media:ro
+```
+
+Para Jellyfin cambian tres líneas:
+
+```yaml
       - SERVER=jellyfin
       - JF_TOKEN=
       - JF_URL=http://192.168.1.10:8096
       - PREFIXES=/Videos=/volume1/Biblioteca
-      #- IGNORE=*/incompletos/*;*/Por ordenar/*
-      #- SECTIONS=Series,Peliculas
     volumes:
       - /volume1/Biblioteca:/volume1/Biblioteca:ro
 ```
@@ -99,7 +113,7 @@ docker compose up -d
 docker logs -f media-nfs-watcher
 ```
 
-Deberías ver la línea `media-nfs-watcher 3.2.0 (jellyfin) -> http://…`, las carpetas vigiladas y `status: healthy`. Copia un fichero a la biblioteca y verás el evento y el `OK` del escaneo.
+Deberías ver la línea `media-nfs-watcher 3.2.0 (plex) -> http://…`, las carpetas vigiladas y `status: healthy`. Copia un fichero a la biblioteca y verás el evento y el `OK` del escaneo.
 
 La imagen está publicada para `amd64`, `arm64`, `arm/v7`, `ppc64le` y `s390x`. Si prefieres construirla tú, clona el repositorio y cambia la línea `image:` por `build: .`.
 
@@ -112,11 +126,11 @@ Los dos tienen API distinta, así que el escaneo parcial se pide de dos formas:
 | Bibliotecas | `GET /library/sections` | `GET /Library/VirtualFolders` |
 | Autenticación | `X-Plex-Token` | `Authorization: MediaBrowser Token="…"` (+ `X-Emby-Token`, para versiones antiguas) |
 | Escaneo parcial | `GET /library/sections/{id}/refresh?path=…` | `POST /Items/{itemId}/Refresh?Recursive=true` |
-| `SECTIONS` | ids de sección: `1,4` | ids o nombres: `Series,Peliculas` |
+| `SECTIONS` | ids de sección: `1,4` | ids o nombres: `Series,Mis películas` |
 
 **Plex** acepta la ruta directamente, así que el watcher le pasa la carpeta del título.
 
-**Jellyfin** no tiene un endpoint «escanea esta ruta» ni «dame el ítem de esta ruta». El watcher busca por la API de búsqueda el ítem cuyo `Path` coincide **exactamente** con la carpeta más profunda del cambio (la temporada si existe; si no, la serie o la película) y refresca ese ítem. Si no encuentra ninguno —un fichero nuevo de una serie que Jellyfin todavía no conoce— refresca el ítem de la biblioteca, que es lo más parecido a lo que hace Plex con la sección.
+**Jellyfin** no tiene un endpoint «escanea esta ruta» ni «dame el ítem de esta ruta». El watcher busca por la API de búsqueda el ítem cuyo `Path` coincide **exactamente** con la carpeta del cambio (la de la serie o el álbum, directamente bajo la biblioteca) y refresca ese ítem. La búsqueda es por nombre, así que prueba con el nombre de la carpeta y, si no hay suerte, sin lo que va entre paréntesis o corchetes (`Serie (2008) [tvdbid-1]` → `Serie`). Si no encuentra ninguno refresca el ítem de la biblioteca entera: pasa con una serie que Jellyfin todavía no conoce y con las carpetas de películas, cuyo ítem apunta al fichero de vídeo y no a la carpeta.
 
 Tres detalles medidos en un Jellyfin 12.4 real:
 
@@ -134,7 +148,7 @@ Tres detalles medidos en un Jellyfin 12.4 real:
 | `JF_TOKEN` | *(obligatoria con Jellyfin)* | Clave de API de Jellyfin (o `JELLYFIN_API_KEY`). |
 | `JF_URL` | `http://127.0.0.1:8096` | Dirección de Jellyfin. También valen `JF_HOST`, `JF_PORT` y los alias `JELLYFIN_URL`, `JELLYFIN_HOST`, `JELLYFIN_PORT`. |
 | `PREFIXES` | *(vacío)* | Equivalencias `RUTA_EN_EL_SERVIDOR=RUTA_AQUÍ` separadas por `;`. Sin ella se asume que las rutas son idénticas en ambos lados. |
-| `SECTIONS` | *(todas)* | Bibliotecas a vigilar: ids de Plex (`1,4`) o ids/nombres de Jellyfin (`Series,Peliculas`). |
+| `SECTIONS` | *(todas)* | Bibliotecas a vigilar, separadas por comas: ids de Plex (`1,4`) o ids/nombres de Jellyfin (`Series,Mis películas`). |
 | `IGNORE` | *(vacío)* | Patrones a ignorar, separados por `;`, sobre la ruta completa: `*/incompletos/*;*/Por ordenar/*`. |
 | `EXTENSIONS` | vídeo, audio y subtítulos | Extensiones que disparan un escaneo, separadas por espacios o comas. Las carpetas nuevas y los borrados lo disparan siempre. |
 | `DEBOUNCE` | `20` | Segundos de espera tras un alta antes de escanear, para agrupar copias. |
@@ -143,7 +157,7 @@ Tres detalles medidos en un Jellyfin 12.4 real:
 | `REDISCOVER` | `600` | Cada cuántos segundos relee las bibliotecas del servidor. |
 | `TZ` | `UTC` | Zona horaria de los logs. |
 
-Ya se ignoran sin configurar nada las carpetas de metadatos y papeleras de Synology y QNAP (`@eaDir`, `#recycle`, `@Recycle`, `#snapshot`, `.@__thumb`), las descargas a medias (`.part`, `.!qB`, `.tmp`, `.crdownload`) y **cualquier fichero o carpeta oculto**. Los dos servidores ya los saltan, y hay clientes que escriben ahí sus pruebas: dropbot crea y borra un `.NNN.write-test.dropbot-part` cada pocos segundos, y sin esta regla cada borrado pedía un escaneo de la carpeta.
+Ya se ignoran sin configurar nada las carpetas de metadatos y papeleras de Synology y QNAP (`@eaDir`, `#recycle`, `@Recycle`, `#snapshot`, `.@__thumb`), las descargas a medias (`.part`, `.!qB`, `.tmp`, `.crdownload`) y **cualquier fichero o carpeta oculto** dentro de la biblioteca. Los dos servidores ya los saltan, y hay clientes que escriben ahí sus pruebas: dropbot crea y borra un `.NNN.write-test.dropbot-part` cada pocos segundos, y sin esta regla cada borrado pedía un escaneo de la carpeta.
 
 ## 🩺 ¿Está funcionando?
 
@@ -159,6 +173,7 @@ docker exec media-nfs-watcher watch.sh --health
 | `ok` | Todo en orden. |
 | `set PLEX_TOKEN (plex) or JF_TOKEN (jellyfin)` | No hay token: no sabe con quién hablar. |
 | `both PLEX_TOKEN and JF_TOKEN are set: choose with SERVER=…` | Tienes los dos puestos; elige uno. |
+| `SERVER=plex but PLEX_TOKEN is not set` / `SERVER=jellyfin but JF_TOKEN is not set` | Has elegido servidor pero falta su token. |
 | `cannot reach plex/jellyfin at …` | El servidor está apagado o la URL está mal. Reintenta cada minuto. |
 | `plex rejected PLEX_TOKEN (http 401)` / `jellyfin rejected JF_TOKEN (http 401)` | Token no válido. |
 | `library folders not found in this container: …` | Falta una equivalencia en `PREFIXES` o un volumen en `compose.yaml`. El mensaje dice qué ruta esperaba. El resto de bibliotecas se siguen vigilando. |

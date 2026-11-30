@@ -17,8 +17,10 @@
 #     keep retrying, and report the reason through the Docker healthcheck
 #     (`watch.sh --health`), so `docker ps` shows "unhealthy" and
 #     `docker inspect` shows why;
-#   * partial scans only (one folder, one show), never a full library scan
-#     unless the kernel tells us events were dropped (OVERFLOW);
+#   * partial scans (one folder, one show) whenever the server can take one;
+#     Plex always can, Jellyfin needs the library item for a folder it does
+#     not know yet. Everything is rescanned only when the kernel tells us
+#     events were dropped (OVERFLOW);
 #   * libraries and their paths are read from the server API, not hardcoded.
 #
 # Licensed MIT.
@@ -129,11 +131,11 @@ JF_URL="${JF_URL%/}"
 JF_TOKEN="${JF_TOKEN:-${JELLYFIN_TOKEN:-${JELLYFIN_API_KEY:-}}}"
 
 case "$SERVER" in
-  plex) BACKEND=plex ;;
+  plex)
+    [ -n "$PLEX_TOKEN" ] || hold "SERVER=plex but PLEX_TOKEN is not set"
+    BACKEND=plex ;;
   jellyfin)
-    if [ -z "$JF_TOKEN" ] && [ -n "$PLEX_TOKEN" ]; then
-      hold "SERVER=jellyfin but only PLEX_TOKEN is set: give me JF_TOKEN (Jellyfin API key)"
-    fi
+    [ -n "$JF_TOKEN" ] || hold "SERVER=jellyfin but JF_TOKEN is not set (Jellyfin API key)"
     BACKEND=jellyfin ;;
   auto)
     if [ -n "$PLEX_TOKEN" ] && [ -n "$JF_TOKEN" ]; then
@@ -177,9 +179,9 @@ RETRY_EVERY=60                           # re-read / retry pace while unhealthy
 PREFIXES="${PREFIXES:-}"
 
 # Only watch these libraries: ids or names, comma separated. Empty = all.
-# Plex uses section ids ("1,4"); Jellyfin accepts ids or names ("Series").
+# Plex uses section ids ("1,4"); Jellyfin accepts ids or names ("TV Shows").
+# Names are compared without case; spaces inside a name are kept.
 SECTIONS="${SECTIONS:-}"
-SECTIONS="${SECTIONS//[[:space:]]/}"
 
 # Extra glob patterns to ignore, matched against the full local path:
 # "*/incomplete/*;*/To sort/*"
@@ -203,6 +205,16 @@ EXT_LIST=("${EXT_LIST[@]#.}")
 EXTS_RE="$(IFS='|'; printf '%s' "${EXT_LIST[*],,}")"
 EXTS_RE="\\.(${EXTS_RE})\$"
 
+declare -a SECTION_LIST=()
+if [ -n "$SECTIONS" ]; then
+  declare -a raw_sections=()
+  IFS=',' read -r -a raw_sections <<< "$SECTIONS"
+  for sec in "${raw_sections[@]}"; do
+    sec="$(trim "$sec")"
+    [ -n "$sec" ] && SECTION_LIST+=("${sec,,}")
+  done
+fi
+
 declare -a IGNORE_PATTERNS=()
 if [ -n "$IGNORE" ]; then
   declare -a raw_patterns=()
@@ -216,7 +228,7 @@ fi
 # ------------------------------------------------------------------ helpers ---
 
 ignore() {
-  local pat
+  local pat row r rel="$1" best=0
   case "$1" in
     # NAS metadata, snapshots and recycle bins (Synology, QNAP, generic)
     */@eaDir|*/@eaDir/*|*/\#snapshot*|*/.@__thumb*|*/@tmp/*|*@[Rr]ecycle*|*/\#recycle*|*/.Trash-*|*/lost+found/*) return 0 ;;
@@ -225,8 +237,15 @@ ignore() {
   esac
   # Hidden files and folders: both servers skip them, and download clients
   # probe the library with dotfiles (dropbot's .NNN.write-test.dropbot-part
-  # made every deletion look like new media)
-  case "/$1" in *"/."?*) return 0 ;; esac
+  # made every deletion look like new media). Only below the library root: a
+  # library that itself lives under a hidden folder is still watched.
+  for row in "${ROOTS[@]}"; do
+    r="${row%%|*}"
+    case "$1" in
+      "$r"/*) [ "${#r}" -gt "$best" ] && { best="${#r}"; rel="${1#"$r"}"; } ;;
+    esac
+  done
+  case "$rel" in */.?*) return 0 ;; esac
   for pat in "${IGNORE_PATTERNS[@]}"; do
     # shellcheck disable=SC2254  # the pattern is meant to be a glob
     case "$1" in $pat) return 0 ;; esac
@@ -276,10 +295,11 @@ remote_to_local() {
 # library_wanted ID TITLE -> 0 when the library must be watched (SECTIONS
 # empty, or matching by id or by name).
 library_wanted() {
-  [ -n "$SECTIONS" ] || return 0
-  case ",${SECTIONS}," in
-    *",$1,"*|*",$2,"*) return 0 ;;
-  esac
+  local want
+  [ "${#SECTION_LIST[@]}" -gt 0 ] || return 0
+  for want in "${SECTION_LIST[@]}"; do
+    [ "$want" = "${1,,}" ] || [ "$want" = "${2,,}" ] && return 0
+  done
   return 1
 }
 
@@ -288,7 +308,7 @@ library_wanted() {
 # PROBLEM and keeps the previous ROOTS when the server cannot be asked. Sets
 # CHANGED=1 when the set of paths changed.
 declare -a ROOTS=()
-declare -A LIB_ROOT=()   # Jellyfin library id -> root path (for item lookups)
+declare -A LIB_ROOT=()   # "library|server_root" -> 1 (a library can hold several)
 SIGNATURE="-"
 CHANGED=0
 
@@ -323,7 +343,7 @@ api_get() {   # url
 }
 
 discover() {
-  local new_sig row rest
+  local new_sig row rest key id title path
 
   NEW=(); MISSING=""; COUNT=0
 
@@ -342,18 +362,18 @@ discover() {
       problem server "unexpected answer from ${URL}${LIBRARIES_ENDPOINT} (is it a Plex server?)"; return 1
     fi
     # section key, title, folder. A section can hold several folders.
-    while IFS=$'\t' read -r key title path; do
+    while IFS=$'\t' read -r key path title; do
       [ -n "$key" ] && [ -n "$path" ] || continue
       add_root "$key" "$path" "$title"
-    done < <(jq -r '.MediaContainer.Directory[]? | .key as $k | .title as $t | .Location[]? | [$k, $t, .path] | @tsv' <<< "$REPLY")
+    done < <(jq -r '.MediaContainer.Directory[]? | .key as $k | .title as $t | .Location[]? | [$k, .path, $t] | @tsv' <<< "$REPLY")
   else
     if ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "$REPLY"; then
       problem server "unexpected answer from ${URL}${LIBRARIES_ENDPOINT} (is it a Jellyfin server?)"; return 1
     fi
-    while IFS=$'\t' read -r id title path; do
+    while IFS=$'\t' read -r id path title; do
       [ -n "$id" ] && [ -n "$path" ] || continue
       add_root "$id" "$path" "$title"
-    done < <(jq -r '.[]? | .ItemId as $i | .Name as $t | .Locations[]? | [$i, $t, .] | @tsv' <<< "$REPLY")
+    done < <(jq -r '.[]? | .ItemId as $i | .Name as $t | .Locations[]? | [$i, ., $t] | @tsv' <<< "$REPLY")
   fi
   solved server
 
@@ -370,18 +390,17 @@ discover() {
     ROOTS=("${NEW[@]}")
     SIGNATURE="$new_sig"
     CHANGED=1
-    ITEM_CACHE=()
     LIB_ROOT=()
     log "watching ${COUNT} library path(s)"
     for row in "${ROOTS[@]}"; do
-      rest="${row#*|}"; LIB_ROOT["${rest##*|}"]="${rest%|*}"
+      rest="${row#*|}"; LIB_ROOT["${rest##*|}|${rest%|*}"]=1
       log "  ${row%%|*}  (library ${rest##*|})"
     done
   fi
   return 0
 }
 
-# Local path -> DESTS ("library|server_path|local_dir"), pointing at the folder
+# Local path -> DESTS ("library|server_path"), pointing at the folder
 # directly under the library root so the server rescans one show/film instead
 # of the whole library. A path can belong to several libraries: all of them are
 # returned.
@@ -399,8 +418,8 @@ local_to_remote() {
         # after a delete, climb to the closest folder that still exists
         while [ ! -d "$d" ] && [ "$d" != "$r" ] && [ -n "$d" ]; do d="${d%/*}"; done
         rel="${d#"$r"}"; rel="${rel#/}"; rel="${rel%%/*}"
-        if [ -n "$rel" ]; then DESTS+=("${lib}|${remote}/${rel}|${d}")
-        else DESTS+=("${lib}|${remote}|${r}"); fi ;;
+        if [ -n "$rel" ]; then DESTS+=("${lib}|${remote}/${rel}")
+        else DESTS+=("${lib}|${remote}"); fi ;;
     esac
   done
   [ "${#DESTS[@]}" -gt 0 ]
@@ -415,24 +434,33 @@ INO_ERR=/tmp/media-nfs-watcher.inotify-err
 # ---------------------------------------------------------------- jellyfin ---
 
 # Jellyfin has no "refresh this path" endpoint and no "get item by path"
-# either, so a folder is resolved to an item: ask the search API and match the
-# Path byte for byte. Prints the item id (empty when there is no match).
-declare -A ITEM_CACHE=()   # server_path -> item id (within one trigger)
-
-resolve_item() {
-  local lib="$1" path="$2" base id
-  [ "$path" = "${LIB_ROOT[$lib]:-}" ] && { printf '%s' "$lib"; return 0; }
-  if [ -n "${ITEM_CACHE[$path]:-}" ]; then printf '%s' "${ITEM_CACHE[$path]}"; return 0; fi
-  base="${path##*/}"
-  id=$(curl -s --max-time 30 -G "${URL}/Items" "${AUTH[@]}" \
-      --data-urlencode "ParentId=${lib}" \
+# either, so the folder under the library root (a show, an album, a film
+# folder) is resolved to an item: ask the search API and match Path byte for
+# byte. The search is by name, and the folder is often not the name
+# ("Show (2008) [tvdbid-1]" holds the item "Show"), so a second search drops
+# the bracketed parts. Prints the item id (empty when there is no match).
+find_item() {   # library, search term, path
+  curl -s --max-time 30 -G "${URL}/Items" "${AUTH[@]}" \
+      --data-urlencode "ParentId=$1" \
       --data-urlencode "Recursive=true" \
-      --data-urlencode "SearchTerm=${base}" \
+      --data-urlencode "SearchTerm=$2" \
       --data-urlencode "IncludeItemTypes=Folder,Series,Season,Movie,Episode,Video,MusicAlbum,BoxSet" \
       --data-urlencode "Fields=Path" \
       --data-urlencode "Limit=200" 2>/dev/null \
-    | jq -r --arg p "$path" '.Items[]? | select(.Path == $p) | .Id' 2>/dev/null | head -1)
-  [ -n "$id" ] && ITEM_CACHE["$path"]="$id"
+    | jq -r --arg p "$3" 'first(.Items[]? | select(.Path == $p) | .Id)' 2>/dev/null
+}
+
+resolve_item() {
+  local lib="$1" path="$2" base clean id
+  base="${path##*/}"
+  id=$(find_item "$lib" "$base" "$path")
+  if [ -z "$id" ]; then
+    clean=$(sed -E 's/[[({][^])}]*[])}]//g' <<< "$base")
+    clean="$(trim "$clean")"
+    if [ -n "$clean" ] && [ "$clean" != "$base" ]; then
+      id=$(find_item "$lib" "$clean" "$path")
+    fi
+  fi
   printf '%s' "$id"
 }
 
@@ -440,26 +468,21 @@ resolve_item() {
 # fail the request is appended to $RETRIES and requeued by the main loop, so
 # nothing is lost while the server is down.
 trigger() {
-  local lib="$1" path="$2" target="$1" seg="$2" scope="library" id code attempt
+  local lib="$1" path="$2" target="$1" scope="library" id code attempt
 
-  if [ "$BACKEND" = "jellyfin" ]; then
-    # Deepest existing item first (a season), then the first folder under the
-    # library root (the show or the film folder), then the library itself.
-    while :; do
-      id=$(resolve_item "$lib" "$seg")
-      if [ -n "$id" ]; then target="$id"; scope="item"; break; fi
-      [ "$seg" = "$path" ] || break
-      seg="${path%/*}"
-      [ -n "$seg" ] || break
-    done
-    if [ "$target" = "$lib" ]; then scope="library"; seg="$path"; fi
+  # Jellyfin: refresh the item of the folder (the show); when it has none yet
+  # (a new show, a film folder) or the change is in the library root, refresh
+  # the library item, which is what discovers new folders.
+  if [ "$BACKEND" = "jellyfin" ] && [ -z "${LIB_ROOT["${lib}|${path}"]:-}" ]; then
+    id=$(resolve_item "$lib" "$path")
+    if [ -n "$id" ]; then target="$id"; scope="item"; fi
   fi
 
   for attempt in 1 2 3; do
     if [ "$BACKEND" = "plex" ]; then
       code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 -G "${AUTH[@]}" \
           "${URL}/library/sections/${lib}/refresh" \
-          --data-urlencode "path=${seg}" 2>/dev/null)
+          --data-urlencode "path=${path}" 2>/dev/null)
     else
       code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 -X POST "${AUTH[@]}" \
           -G "${URL}/Items/${target}/Refresh" \
@@ -471,11 +494,11 @@ trigger() {
     fi
     case "$code" in
       200|202|204)
-        log "OK   ${scope}=${target} path=${seg}"
+        log "OK   ${scope}=${target} path=${path}"
         : > "$SCAN_OK"
         return 0 ;;
     esac
-    err "scan failed (attempt ${attempt}/3) ${scope}=${target} path=${seg} http=${code:-no_response}"
+    err "scan failed (attempt ${attempt}/3) ${scope}=${target} path=${path} http=${code:-no_response}"
     [ "$attempt" -lt 3 ] && sleep $(( attempt * 5 ))
   done
   printf 'http %s\n' "${code:-no_response}" > "$SCAN_ERR"
@@ -656,9 +679,8 @@ while :; do
         if [ "$action" = "delete" ]; then wait_for="$DELETE_DEBOUNCE"; else wait_for="$DEBOUNCE"; fi
         now
         for dest in "${DESTS[@]}"; do
-          lib="${dest%%|*}"; rest="${dest#*|}"
-          DUE["${lib}|${rest%|*}"]=$(( NOW + wait_for ))
-          log "ev ${ev} ${path}  ->  queued ${lib} ${rest%|*} (in ${wait_for}s)"
+          DUE["$dest"]=$(( NOW + wait_for ))
+          log "ev ${ev} ${path}  ->  queued ${dest%%|*} ${dest#*|} (in ${wait_for}s)"
         done
       fi
     fi
