@@ -13,21 +13,21 @@
   <a href="./README_EN.md">ReadMe in English</a>
 </h3>
 
-> Que **Plex** o **Jellyfin** se enteren al momento de lo que añades a tu biblioteca cuando la tienen montada por NFS o SMB.
+> Que **Plex**, **Jellyfin** o **Emby** se enteren al momento de lo que añades a tu biblioteca cuando la tienen montada por NFS o SMB.
 
 > [!NOTE]
-> Este proyecto se llamaba `plex-nfs-watcher`. Desde la 3.2.0 también habla con Jellyfin y la imagen es `dgongut/media-nfs-watcher`. Si vienes de la anterior, cambia la línea `image:`; las variables son las mismas.
+> Este proyecto se llamaba `plex-nfs-watcher`. Desde la 3.2.0 también habla con Jellyfin y Emby, y la imagen es `dgongut/media-nfs-watcher`. Si vienes de la anterior, cambia la línea `image:`; las variables son las mismas.
 
 ## El problema
 
-Plex y Jellyfin detectan los ficheros nuevos con inotify, y inotify **no funciona sobre carpetas de red**. Si tu servidor lee la biblioteca por NFS, SMB o CIFS desde un NAS, la opción de escaneo automático no hace nada: lo nuevo no aparece hasta el siguiente escaneo programado o hasta que le das a mano.
+Plex, Jellyfin y Emby detectan los ficheros nuevos con inotify, y inotify **no funciona sobre carpetas de red**. Si tu servidor lee la biblioteca por NFS, SMB o CIFS desde un NAS, la opción de escaneo automático no hace nada: lo nuevo no aparece hasta el siguiente escaneo programado o hasta que le das a mano.
 
 ## La solución
 
-Un contenedor diminuto (Alpine + bash) que se ejecuta **en la máquina que tiene los discos**, donde inotify sí funciona. Cuando algo cambia, le pide al servidor por su API que escanee **solo esa carpeta**. Habla con Plex y con Jellyfin; eliges con una variable.
+Un contenedor diminuto (Alpine + bash) que se ejecuta **en la máquina que tiene los discos**, donde inotify sí funciona. Cuando algo cambia, le pide al servidor por su API que escanee **solo esa carpeta**. Habla con Plex, Jellyfin y Emby; eliges con una variable.
 
 ```
-   NAS (discos)                            Servidor Plex o Jellyfin
+   NAS (discos)                         Servidor Plex, Jellyfin o Emby
 ┌──────────────────────┐                  ┌────────────────────────┐
 │ /volume1/media       │ ◄──── NFS ────── │ /media                 │
 │        │ inotify     │                  │                        │
@@ -48,9 +48,10 @@ Un contenedor diminuto (Alpine + bash) que se ejecuta **en la máquina que tiene
 
 | `SERVER` | Variables | Qué hace |
 |---|---|---|
-| `auto` *(por defecto)* | — | Plex si solo hay `PLEX_TOKEN`, Jellyfin si solo hay `JF_TOKEN`. Con los dos puestos pide que elijas, para no adivinar. |
+| `auto` *(por defecto)* | — | El servidor cuyo token esté puesto: `PLEX_TOKEN`, `JF_TOKEN` o `EMBY_TOKEN`. Con más de uno pide que elijas, para no adivinar. |
 | `plex` | `PLEX_TOKEN`, `PLEX_URL` | Plex Media Server. |
 | `jellyfin` | `JF_TOKEN`, `JF_URL` | Jellyfin (10.8 en adelante). |
+| `emby` | `EMBY_TOKEN`, `EMBY_URL` | Emby Server (probado con 4.10). |
 
 Si ya lo tenías montado con Plex, no cambias nada: `PLEX_TOKEN` y `PLEX_URL` siguen siendo las mismas variables.
 
@@ -78,7 +79,7 @@ services:
       - /volume1/media:/volume1/media:ro
 ```
 
-Para Jellyfin cambian tres líneas:
+Para Jellyfin cambian tres líneas (con Emby son las mismas, con `SERVER=emby`, `EMBY_TOKEN` y `EMBY_URL`):
 
 ```yaml
       - SERVER=jellyfin
@@ -94,7 +95,8 @@ Para Jellyfin cambian tres líneas:
 - **El token**:
   - Plex: el token de tu servidor. [Cómo encontrarlo](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/).
   - Jellyfin: *Panel de administración → API Keys → +*. No es la contraseña de tu usuario.
-- **La URL**: la dirección del servidor vista desde el NAS (`PLEX_URL` o `JF_URL`).
+  - Emby: *Ajustes → Claves de API → Nueva clave de API*.
+- **La URL**: la dirección del servidor vista desde el NAS (`PLEX_URL`, `JF_URL` o `EMBY_URL`).
 - **`PREFIXES` y `volumes`**: el servidor y el NAS ven los mismos ficheros con rutas distintas, y hay que decir la equivalencia como `RUTA_EN_EL_SERVIDOR=RUTA_EN_EL_NAS`. Mira qué carpeta tiene cada biblioteca en los ajustes del servidor y tradúcela a la ruta real del NAS. Monta esas mismas carpetas en `volumes`; con solo lectura (`:ro`) basta.
 
 Si tienes varias carpetas, sepáralas con `;` y monta todas:
@@ -119,7 +121,7 @@ La imagen está publicada para `amd64`, `arm64`, `arm/v7`, `ppc64le` y `s390x`. 
 
 ## Cómo escanea cada servidor
 
-Los dos tienen API distinta, así que el escaneo parcial se pide de dos formas:
+Plex tiene una API y Jellyfin otra, así que el escaneo parcial se pide de dos formas. Emby usa las mismas llamadas que Jellyfin (Jellyfin nació como fork de Emby), autenticándose solo con `X-Emby-Token`:
 
 | | Plex | Jellyfin |
 |---|---|---|
@@ -130,7 +132,7 @@ Los dos tienen API distinta, así que el escaneo parcial se pide de dos formas:
 
 **Plex** acepta la ruta directamente, así que el watcher le pasa la carpeta del título.
 
-**Jellyfin** no tiene un endpoint «escanea esta ruta» ni «dame el ítem de esta ruta». El watcher busca por la API de búsqueda el ítem cuyo `Path` coincide **exactamente** con la carpeta del cambio (la de la serie o el álbum, directamente bajo la biblioteca) y refresca ese ítem. La búsqueda es por nombre, así que prueba con el nombre de la carpeta y, si no hay suerte, sin lo que va entre paréntesis o corchetes (`Serie (2008) [tvdbid-1]` → `Serie`). Si no encuentra ninguno refresca el ítem de la biblioteca entera: pasa con una serie que Jellyfin todavía no conoce y con las carpetas de películas, cuyo ítem apunta al fichero de vídeo y no a la carpeta.
+**Jellyfin y Emby** no tienen un endpoint «escanea esta ruta» ni «dame el ítem de esta ruta». El watcher busca por la API de búsqueda el ítem cuyo `Path` coincide **exactamente** con la carpeta del cambio (la de la serie o el álbum, directamente bajo la biblioteca) y refresca ese ítem. La búsqueda es por nombre, así que prueba con el nombre de la carpeta y, si no hay suerte, sin lo que va entre paréntesis o corchetes (`Serie (2008) [tvdbid-1]` → `Serie`). Si no encuentra ninguno refresca el ítem de la biblioteca entera: pasa con una serie que el servidor todavía no conoce y con las carpetas de películas, cuyo ítem apunta al fichero de vídeo y no a la carpeta.
 
 Tres detalles medidos en un Jellyfin 12.4 real:
 
@@ -142,13 +144,15 @@ Tres detalles medidos en un Jellyfin 12.4 real:
 
 | Variable | Por defecto | Qué hace |
 |---|---|---|
-| `SERVER` | `auto` | `auto`, `plex` o `jellyfin`. |
+| `SERVER` | `auto` | `auto`, `plex`, `jellyfin` o `emby`. |
 | `PLEX_TOKEN` | *(obligatoria con Plex)* | Token de Plex. |
 | `PLEX_URL` | `http://127.0.0.1:32400` | Dirección de Plex. También valen `PLEX_HOST` y `PLEX_PORT`. |
 | `JF_TOKEN` | *(obligatoria con Jellyfin)* | Clave de API de Jellyfin (o `JELLYFIN_API_KEY`). |
 | `JF_URL` | `http://127.0.0.1:8096` | Dirección de Jellyfin. También valen `JF_HOST`, `JF_PORT` y los alias `JELLYFIN_URL`, `JELLYFIN_HOST`, `JELLYFIN_PORT`. |
+| `EMBY_TOKEN` | *(obligatoria con Emby)* | Clave de API de Emby (o `EMBY_API_KEY`). |
+| `EMBY_URL` | `http://127.0.0.1:8096` | Dirección de Emby. También valen `EMBY_HOST` y `EMBY_PORT`. |
 | `PREFIXES` | *(vacío)* | Equivalencias `RUTA_EN_EL_SERVIDOR=RUTA_AQUÍ` separadas por `;`. Sin ella se asume que las rutas son idénticas en ambos lados. |
-| `SECTIONS` | *(todas)* | Bibliotecas a vigilar, separadas por comas: ids de Plex (`1,4`) o ids/nombres de Jellyfin (`Series,Mis películas`). |
+| `SECTIONS` | *(todas)* | Bibliotecas a vigilar, separadas por comas: ids de Plex (`1,4`) o ids/nombres de Jellyfin y Emby (`Series,Mis películas`). |
 | `IGNORE` | *(vacío)* | Patrones a ignorar, separados por `;`, sobre la ruta completa: `*/incompletos/*;*/Por ordenar/*`. |
 | `EXTENSIONS` | vídeo, audio y subtítulos | Extensiones que disparan un escaneo, separadas por espacios o comas. Las carpetas nuevas y los borrados lo disparan siempre. |
 | `DEBOUNCE` | `20` | Segundos de espera tras un alta antes de escanear, para agrupar copias. |
@@ -171,11 +175,11 @@ docker exec media-nfs-watcher watch.sh --health
 | Mensaje | Qué pasa |
 |---|---|
 | `ok` | Todo en orden. |
-| `set PLEX_TOKEN (plex) or JF_TOKEN (jellyfin)` | No hay token: no sabe con quién hablar. |
-| `both PLEX_TOKEN and JF_TOKEN are set: choose with SERVER=…` | Tienes los dos puestos; elige uno. |
-| `SERVER=plex but PLEX_TOKEN is not set` / `SERVER=jellyfin but JF_TOKEN is not set` | Has elegido servidor pero falta su token. |
-| `cannot reach plex/jellyfin at …` | El servidor está apagado o la URL está mal. Reintenta cada minuto. |
-| `plex rejected PLEX_TOKEN (http 401)` / `jellyfin rejected JF_TOKEN (http 401)` | Token no válido. |
+| `set PLEX_TOKEN (plex), JF_TOKEN (jellyfin) or EMBY_TOKEN (emby)` | No hay token: no sabe con quién hablar. |
+| `more than one of PLEX_TOKEN, JF_TOKEN and EMBY_TOKEN is set: choose with SERVER=…` | Tienes varios puestos; elige uno. |
+| `SERVER=plex but PLEX_TOKEN is not set` (o `jellyfin` / `JF_TOKEN`, `emby` / `EMBY_TOKEN`) | Has elegido servidor pero falta su token. |
+| `cannot reach plex/jellyfin/emby at …` | El servidor está apagado o la URL está mal. Reintenta cada minuto. |
+| `plex rejected PLEX_TOKEN (http 401)` (o `jellyfin` / `JF_TOKEN`, `emby` / `EMBY_TOKEN`) | Token no válido. |
 | `library folders not found in this container: …` | Falta una equivalencia en `PREFIXES` o un volumen en `compose.yaml`. El mensaje dice qué ruta esperaba. El resto de bibliotecas se siguen vigilando. |
 | `plex is not accepting scan requests …` | El servidor responde con error a los escaneos. Siguen en cola y se reintentan. |
 | `inotifywait is not running: … upper limit on inotify watches …` | Hay que subir el límite de inotify (ver abajo). |
@@ -208,7 +212,7 @@ Ese cambio se pierde al reiniciar. En Linux normal, añádelo a `/etc/sysctl.con
 
 **¿Jellyfin no tiene ya «monitorización en tiempo real»?** Sí, pero usa inotify: sobre NFS o SMB no recibe nada, exactamente igual que Plex.
 
-**¿Puedo vigilar Plex y Jellyfin a la vez?** Un contenedor por servidor, con el mismo volumen montado y `SERVER` distinto en cada uno. Es más limpio que meter dos backends en un proceso, y `SECTIONS` permite repartir bibliotecas.
+**¿Puedo vigilar varios servidores a la vez?** Un contenedor por servidor, con el mismo volumen montado y `SERVER` distinto en cada uno. Es más limpio que meter dos backends en un proceso, y `SECTIONS` permite repartir bibliotecas.
 
 **¿Modifica algo de mi biblioteca?** No. Solo lee (el volumen puede ir en `:ro`) y llama a la API para pedir escaneos. En Jellyfin el refresco va con `MetadataRefreshMode=Default` y sin reemplazar metadatos ni imágenes.
 

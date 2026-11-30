@@ -18,7 +18,8 @@ services:
   # ------------------------------------------------------------ Jellyfin ----
   # Descomenta este bloque (y comenta el de arriba si no usas Plex) para
   # vigilar una biblioteca de Jellyfin. Solo cambian tres variables:
-  # JF_TOKEN, JF_URL y su PREFIXES.
+  # JF_TOKEN, JF_URL y su PREFIXES. Con Emby es igual: SERVER=emby,
+  # EMBY_TOKEN y EMBY_URL.
   #media-nfs-watcher-jellyfin:
   #  image: dgongut/media-nfs-watcher:latest
   #  container_name: media-nfs-watcher-jellyfin

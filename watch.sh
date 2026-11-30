@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# media-nfs-watcher — trigger Plex or Jellyfin library scans from inotify events.
+# media-nfs-watcher — trigger Plex, Jellyfin or Emby library scans from inotify events.
 #
 # Plex and Jellyfin only notice new media on local disks through inotify. On
 # NFS/SMB/CIFS mounts (or bind-mounted remote shares inside Docker) inotify
@@ -10,6 +10,7 @@
 # Both servers speak a different API, so the script picks a backend:
 #   SERVER=plex      (PLEX_URL, PLEX_TOKEN)
 #   SERVER=jellyfin  (JF_URL, JF_TOKEN)
+#   SERVER=emby      (EMBY_URL, EMBY_TOKEN)   same API family as Jellyfin
 #   SERVER=auto      default: whatever token is set
 #
 # Design notes:
@@ -130,6 +131,12 @@ JF_URL="${JF_URL:-${JELLYFIN_URL:-http://${JF_HOST}:${JF_PORT}}}"
 JF_URL="${JF_URL%/}"
 JF_TOKEN="${JF_TOKEN:-${JELLYFIN_TOKEN:-${JELLYFIN_API_KEY:-}}}"
 
+EMBY_HOST="${EMBY_HOST:-127.0.0.1}"
+EMBY_PORT="${EMBY_PORT:-8096}"
+EMBY_URL="${EMBY_URL:-http://${EMBY_HOST}:${EMBY_PORT}}"
+EMBY_URL="${EMBY_URL%/}"
+EMBY_TOKEN="${EMBY_TOKEN:-${EMBY_API_KEY:-}}"
+
 case "$SERVER" in
   plex)
     [ -n "$PLEX_TOKEN" ] || hold "SERVER=plex but PLEX_TOKEN is not set"
@@ -137,23 +144,32 @@ case "$SERVER" in
   jellyfin)
     [ -n "$JF_TOKEN" ] || hold "SERVER=jellyfin but JF_TOKEN is not set (Jellyfin API key)"
     BACKEND=jellyfin ;;
+  emby)
+    [ -n "$EMBY_TOKEN" ] || hold "SERVER=emby but EMBY_TOKEN is not set (Emby API key)"
+    BACKEND=emby ;;
   auto)
-    if [ -n "$PLEX_TOKEN" ] && [ -n "$JF_TOKEN" ]; then
-      hold "both PLEX_TOKEN and JF_TOKEN are set: choose with SERVER=plex or SERVER=jellyfin"
-    elif [ -n "$PLEX_TOKEN" ]; then BACKEND=plex
-    elif [ -n "$JF_TOKEN" ]; then BACKEND=jellyfin
-    else
-      hold "set PLEX_TOKEN (plex) or JF_TOKEN (jellyfin)"
-    fi ;;
-  *) hold "SERVER='${SERVER}' is not valid: use auto, plex or jellyfin" ;;
+    case "${PLEX_TOKEN:+p}${JF_TOKEN:+j}${EMBY_TOKEN:+e}" in
+      p) BACKEND=plex ;;
+      j) BACKEND=jellyfin ;;
+      e) BACKEND=emby ;;
+      '') hold "set PLEX_TOKEN (plex), JF_TOKEN (jellyfin) or EMBY_TOKEN (emby)" ;;
+      *) hold "more than one of PLEX_TOKEN, JF_TOKEN and EMBY_TOKEN is set: choose with SERVER=plex, SERVER=jellyfin or SERVER=emby" ;;
+    esac ;;
+  *) hold "SERVER='${SERVER}' is not valid: use auto, plex, jellyfin or emby" ;;
 esac
 
-# Both servers are asked for JSON, through different auth headers.
+# Every server is asked for JSON, through different auth headers. Emby and
+# Jellyfin share the API used here (Jellyfin is a fork of Emby).
 if [ "$BACKEND" = "plex" ]; then
   AUTH=(-H "Accept: application/json" -H "X-Plex-Token: ${PLEX_TOKEN}")
   URL="$PLEX_URL"
   LIBRARIES_ENDPOINT=/library/sections
   TOKEN_NAME=PLEX_TOKEN
+elif [ "$BACKEND" = "emby" ]; then
+  AUTH=(-H "Accept: application/json" -H "X-Emby-Token: ${EMBY_TOKEN}")
+  URL="$EMBY_URL"
+  LIBRARIES_ENDPOINT=/Library/VirtualFolders
+  TOKEN_NAME=EMBY_TOKEN
 else
   # Older Jellyfin releases only know X-Emby-Token; sending both keeps one
   # image working from 10.8 to 12.x.
@@ -368,7 +384,7 @@ discover() {
     done < <(jq -r '.MediaContainer.Directory[]? | .key as $k | .title as $t | .Location[]? | [$k, .path, $t] | @tsv' <<< "$REPLY")
   else
     if ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "$REPLY"; then
-      problem server "unexpected answer from ${URL}${LIBRARIES_ENDPOINT} (is it a Jellyfin server?)"; return 1
+      problem server "unexpected answer from ${URL}${LIBRARIES_ENDPOINT} (is it a ${BACKEND^} server?)"; return 1
     fi
     while IFS=$'\t' read -r id path title; do
       [ -n "$id" ] && [ -n "$path" ] || continue
@@ -470,10 +486,10 @@ resolve_item() {
 trigger() {
   local lib="$1" path="$2" target="$1" scope="library" id code attempt
 
-  # Jellyfin: refresh the item of the folder (the show); when it has none yet
+  # Jellyfin and Emby: refresh the item of the folder (the show); when it has none yet
   # (a new show, a film folder) or the change is in the library root, refresh
   # the library item, which is what discovers new folders.
-  if [ "$BACKEND" = "jellyfin" ] && [ -z "${LIB_ROOT["${lib}|${path}"]:-}" ]; then
+  if [ "$BACKEND" != "plex" ] && [ -z "${LIB_ROOT["${lib}|${path}"]:-}" ]; then
     id=$(resolve_item "$lib" "$path")
     if [ -n "$id" ]; then target="$id"; scope="item"; fi
   fi
