@@ -7,8 +7,8 @@ services:
     environment:
       - TZ=Europe/Madrid
       - SERVER=plex
-      - PLEX_TOKEN=
-      - PLEX_URL=http://192.168.1.10:32400
+      - SERVER_URL=http://192.168.1.10:32400
+      - SERVER_TOKEN=
       - PREFIXES=/media=/volume1/media
       #- IGNORE=*/incomplete/*;*/To sort/*
       #- SECTIONS=1,2
@@ -17,9 +17,8 @@ services:
 
   # ------------------------------------------------------------ Jellyfin ----
   # Descomenta este bloque (y comenta el de arriba si no usas Plex) para
-  # vigilar una biblioteca de Jellyfin. Solo cambian tres variables:
-  # JF_TOKEN, JF_URL y su PREFIXES. Con Emby es igual: SERVER=emby,
-  # EMBY_TOKEN y EMBY_URL.
+  # vigilar una biblioteca de Jellyfin o de Emby (SERVER=emby). Las variables
+  # son las mismas; cambian el servidor, el puerto y las rutas.
   #media-nfs-watcher-jellyfin:
   #  image: dgongut/media-nfs-watcher:latest
   #  container_name: media-nfs-watcher-jellyfin
@@ -27,8 +26,8 @@ services:
   #  environment:
   #    - TZ=Europe/Madrid
   #    - SERVER=jellyfin
-  #    - JF_TOKEN=                # Panel de Jellyfin -> API Keys
-  #    - JF_URL=http://192.168.1.10:8096
+  #    - SERVER_URL=http://192.168.1.10:8096
+  #    - SERVER_TOKEN=            # Panel de Jellyfin -> API Keys
   #    - PREFIXES=/Videos=/volume1/Biblioteca
   #    #- SECTIONS=Series,Mis películas
   #  volumes:

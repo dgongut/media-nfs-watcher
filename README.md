@@ -16,7 +16,7 @@
 > Que **Plex**, **Jellyfin** o **Emby** se enteren al momento de lo que añades a tu biblioteca cuando la tienen montada por NFS o SMB.
 
 > [!NOTE]
-> Este proyecto se llamaba `plex-nfs-watcher`. Desde la 3.2.0 también habla con Jellyfin y Emby, y la imagen es `dgongut/media-nfs-watcher`. Si vienes de la anterior, cambia la línea `image:`; las variables son las mismas.
+> Este proyecto se llamaba `plex-nfs-watcher`. Desde la 3.2.0 también habla con Jellyfin y Emby, y la imagen es `dgongut/media-nfs-watcher`. Si vienes de la anterior, cambia la línea `image:`; las variables de antes siguen funcionando.
 
 ## El problema
 
@@ -46,14 +46,16 @@ Un contenedor diminuto (Alpine + bash) que se ejecuta **en la máquina que tiene
 
 ## Qué servidor usa
 
-| `SERVER` | Variables | Qué hace |
-|---|---|---|
-| `auto` *(por defecto)* | — | El servidor cuyo token esté puesto: `PLEX_TOKEN`, `JF_TOKEN` o `EMBY_TOKEN`. Con más de uno pide que elijas, para no adivinar. |
-| `plex` | `PLEX_TOKEN`, `PLEX_URL` | Plex Media Server. |
-| `jellyfin` | `JF_TOKEN`, `JF_URL` | Jellyfin (10.8 en adelante). |
-| `emby` | `EMBY_TOKEN`, `EMBY_URL` | Emby Server (probado con 4.10). |
+| `SERVER` | Servidor |
+|---|---|
+| `plex` | Plex Media Server. |
+| `jellyfin` | Jellyfin (10.8 en adelante; probado con 12.4). |
+| `emby` | Emby Server (probado con 4.10). |
 
-Si ya lo tenías montado con Plex, no cambias nada: `PLEX_TOKEN` y `PLEX_URL` siguen siendo las mismas variables.
+Las otras dos variables son las mismas para los tres: `SERVER_URL` y `SERVER_TOKEN`.
+
+> [!NOTE]
+> Las variables de versiones anteriores (`PLEX_TOKEN` y `PLEX_URL`, `JF_TOKEN` y `JF_URL`, `EMBY_TOKEN` y `EMBY_URL`) siguen funcionando, y con ellas no hace falta `SERVER`: el nombre del token ya dice qué servidor es. Si lo tenías montado con Plex, no tienes que cambiar nada.
 
 ## 🚀 Puesta en marcha
 
@@ -70,8 +72,8 @@ services:
     environment:
       - TZ=Europe/Madrid
       - SERVER=plex
-      - PLEX_TOKEN=
-      - PLEX_URL=http://192.168.1.10:32400
+      - SERVER_URL=http://192.168.1.10:32400
+      - SERVER_TOKEN=
       - PREFIXES=/media=/volume1/media
       #- IGNORE=*/incompletos/*;*/Por ordenar/*
       #- SECTIONS=1,2
@@ -79,12 +81,12 @@ services:
       - /volume1/media:/volume1/media:ro
 ```
 
-Para Jellyfin cambian tres líneas (con Emby son las mismas, con `SERVER=emby`, `EMBY_TOKEN` y `EMBY_URL`):
+Con Jellyfin o Emby solo cambian el nombre del servidor y el puerto (y aquí, de ejemplo, las rutas):
 
 ```yaml
-      - SERVER=jellyfin
-      - JF_TOKEN=
-      - JF_URL=http://192.168.1.10:8096
+      - SERVER=jellyfin          # o emby
+      - SERVER_URL=http://192.168.1.10:8096
+      - SERVER_TOKEN=
       - PREFIXES=/Videos=/volume1/Biblioteca
     volumes:
       - /volume1/Biblioteca:/volume1/Biblioteca:ro
@@ -92,11 +94,11 @@ Para Jellyfin cambian tres líneas (con Emby son las mismas, con `SERVER=emby`, 
 
 ### 2. Rellena tres cosas
 
-- **El token**:
+- **`SERVER_TOKEN`**:
   - Plex: el token de tu servidor. [Cómo encontrarlo](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/).
   - Jellyfin: *Panel de administración → API Keys → +*. No es la contraseña de tu usuario.
   - Emby: *Ajustes → Claves de API → Nueva clave de API*.
-- **La URL**: la dirección del servidor vista desde el NAS (`PLEX_URL`, `JF_URL` o `EMBY_URL`).
+- **`SERVER_URL`**: la dirección del servidor vista desde el NAS.
 - **`PREFIXES` y `volumes`**: el servidor y el NAS ven los mismos ficheros con rutas distintas, y hay que decir la equivalencia como `RUTA_EN_EL_SERVIDOR=RUTA_EN_EL_NAS`. Mira qué carpeta tiene cada biblioteca en los ajustes del servidor y tradúcela a la ruta real del NAS. Monta esas mismas carpetas en `volumes`; con solo lectura (`:ro`) basta.
 
 Si tienes varias carpetas, sepáralas con `;` y monta todas:
@@ -115,7 +117,7 @@ docker compose up -d
 docker logs -f media-nfs-watcher
 ```
 
-Deberías ver la línea `media-nfs-watcher 3.2.0 (plex) -> http://…`, las carpetas vigiladas y `status: healthy`. Copia un fichero a la biblioteca y verás el evento y el `OK` del escaneo.
+Deberías ver la línea `media-nfs-watcher 3.3.0 (plex) -> http://…`, las carpetas vigiladas y `status: healthy`. Copia un fichero a la biblioteca y verás el evento y el `OK` del escaneo.
 
 La imagen está publicada para `amd64`, `arm64`, `arm/v7`, `ppc64le` y `s390x`. Si prefieres construirla tú, clona el repositorio y cambia la línea `image:` por `build: .`.
 
@@ -144,13 +146,9 @@ Tres detalles medidos en un Jellyfin 12.4 real:
 
 | Variable | Por defecto | Qué hace |
 |---|---|---|
-| `SERVER` | `auto` | `auto`, `plex`, `jellyfin` o `emby`. |
-| `PLEX_TOKEN` | *(obligatoria con Plex)* | Token de Plex. |
-| `PLEX_URL` | `http://127.0.0.1:32400` | Dirección de Plex. También valen `PLEX_HOST` y `PLEX_PORT`. |
-| `JF_TOKEN` | *(obligatoria con Jellyfin)* | Clave de API de Jellyfin (o `JELLYFIN_API_KEY`). |
-| `JF_URL` | `http://127.0.0.1:8096` | Dirección de Jellyfin. También valen `JF_HOST`, `JF_PORT` y los alias `JELLYFIN_URL`, `JELLYFIN_HOST`, `JELLYFIN_PORT`. |
-| `EMBY_TOKEN` | *(obligatoria con Emby)* | Clave de API de Emby (o `EMBY_API_KEY`). |
-| `EMBY_URL` | `http://127.0.0.1:8096` | Dirección de Emby. También valen `EMBY_HOST` y `EMBY_PORT`. |
+| `SERVER` | *(obligatoria)* | `plex`, `jellyfin` o `emby`. |
+| `SERVER_TOKEN` | *(obligatoria)* | Token de Plex o clave de API de Jellyfin o Emby. |
+| `SERVER_URL` | `http://127.0.0.1:32400` con Plex, `http://127.0.0.1:8096` con Jellyfin y Emby | Dirección del servidor. También valen `SERVER_HOST` y `SERVER_PORT` por separado. |
 | `PREFIXES` | *(vacío)* | Equivalencias `RUTA_EN_EL_SERVIDOR=RUTA_AQUÍ` separadas por `;`. Sin ella se asume que las rutas son idénticas en ambos lados. |
 | `SECTIONS` | *(todas)* | Bibliotecas a vigilar, separadas por comas: ids de Plex (`1,4`) o ids/nombres de Jellyfin y Emby (`Series,Mis películas`). |
 | `IGNORE` | *(vacío)* | Patrones a ignorar, separados por `;`, sobre la ruta completa: `*/incompletos/*;*/Por ordenar/*`. |
@@ -175,11 +173,12 @@ docker exec media-nfs-watcher watch.sh --health
 | Mensaje | Qué pasa |
 |---|---|
 | `ok` | Todo en orden. |
-| `set PLEX_TOKEN (plex), JF_TOKEN (jellyfin) or EMBY_TOKEN (emby)` | No hay token: no sabe con quién hablar. |
-| `more than one of PLEX_TOKEN, JF_TOKEN and EMBY_TOKEN is set: choose with SERVER=…` | Tienes varios puestos; elige uno. |
-| `SERVER=plex but PLEX_TOKEN is not set` (o `jellyfin` / `JF_TOKEN`, `emby` / `EMBY_TOKEN`) | Has elegido servidor pero falta su token. |
+| `set SERVER (plex, jellyfin or emby), SERVER_URL and SERVER_TOKEN` | No hay configuración: no sabe con quién hablar. |
+| `SERVER_TOKEN is set but SERVER is not: use SERVER=…` | Falta decir qué servidor es. |
+| `SERVER=plex but SERVER_TOKEN is not set` | Has elegido servidor pero falta su token. |
+| `more than one of PLEX_TOKEN, JF_TOKEN and EMBY_TOKEN is set: choose with SERVER=…` | Con las variables antiguas, tienes varios tokens puestos; elige uno. |
 | `cannot reach plex/jellyfin/emby at …` | El servidor está apagado o la URL está mal. Reintenta cada minuto. |
-| `plex rejected PLEX_TOKEN (http 401)` (o `jellyfin` / `JF_TOKEN`, `emby` / `EMBY_TOKEN`) | Token no válido. |
+| `plex rejected SERVER_TOKEN (http 401)` | Token no válido. |
 | `library folders not found in this container: …` | Falta una equivalencia en `PREFIXES` o un volumen en `compose.yaml`. El mensaje dice qué ruta esperaba. El resto de bibliotecas se siguen vigilando. |
 | `plex is not accepting scan requests …` | El servidor responde con error a los escaneos. Siguen en cola y se reintentan. |
 | `inotifywait is not running: … upper limit on inotify watches …` | Hay que subir el límite de inotify (ver abajo). |

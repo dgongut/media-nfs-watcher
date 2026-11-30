@@ -7,11 +7,11 @@
 # watcher runs on the machine that owns the disks and asks the media server to
 # refresh just the changed path.
 #
-# Both servers speak a different API, so the script picks a backend:
-#   SERVER=plex      (PLEX_URL, PLEX_TOKEN)
-#   SERVER=jellyfin  (JF_URL, JF_TOKEN)
-#   SERVER=emby      (EMBY_URL, EMBY_TOKEN)   same API family as Jellyfin
-#   SERVER=auto      default: whatever token is set
+# The servers speak different APIs, so the script picks a backend:
+#   SERVER=plex | jellyfin | emby   with SERVER_URL and SERVER_TOKEN
+# Emby and Jellyfin share the API family. The older per-server variables
+# (PLEX_TOKEN, JF_TOKEN, EMBY_TOKEN and their URLs) keep working, and with
+# them SERVER may be left out.
 #
 # Design notes:
 #   * never die on a problem a restart cannot fix: stay up, keep the queue,
@@ -28,7 +28,7 @@
 
 set -uo pipefail
 
-VERSION="3.2.0"
+VERSION="3.3.0"
 
 STATUS=/tmp/media-nfs-watcher.status
 STALE_AFTER=90   # seconds without a heartbeat before --health reports a stall
@@ -119,67 +119,65 @@ trap 'log "stopping"; stop_inotify; exit 0' TERM INT
 SERVER="${SERVER:-auto}"
 SERVER="${SERVER,,}"
 
-PLEX_HOST="${PLEX_HOST:-127.0.0.1}"
-PLEX_PORT="${PLEX_PORT:-32400}"
-PLEX_URL="${PLEX_URL:-http://${PLEX_HOST}:${PLEX_PORT}}"
-PLEX_URL="${PLEX_URL%/}"
+# One server at a time, so one pair of variables: SERVER_URL and SERVER_TOKEN.
+# The names from before the watcher spoke to three servers (PLEX_*, JF_* /
+# JELLYFIN_*, EMBY_*) still work, and with them SERVER can stay unset: the
+# name of the token says which server it is.
+SERVER_TOKEN="${SERVER_TOKEN:-}"
 PLEX_TOKEN="${PLEX_TOKEN:-}"
-
-JF_HOST="${JF_HOST:-${JELLYFIN_HOST:-127.0.0.1}}"
-JF_PORT="${JF_PORT:-${JELLYFIN_PORT:-8096}}"
-JF_URL="${JF_URL:-${JELLYFIN_URL:-http://${JF_HOST}:${JF_PORT}}}"
-JF_URL="${JF_URL%/}"
 JF_TOKEN="${JF_TOKEN:-${JELLYFIN_TOKEN:-${JELLYFIN_API_KEY:-}}}"
-
-EMBY_HOST="${EMBY_HOST:-127.0.0.1}"
-EMBY_PORT="${EMBY_PORT:-8096}"
-EMBY_URL="${EMBY_URL:-http://${EMBY_HOST}:${EMBY_PORT}}"
-EMBY_URL="${EMBY_URL%/}"
 EMBY_TOKEN="${EMBY_TOKEN:-${EMBY_API_KEY:-}}"
 
 case "$SERVER" in
-  plex)
-    [ -n "$PLEX_TOKEN" ] || hold "SERVER=plex but PLEX_TOKEN is not set"
-    BACKEND=plex ;;
-  jellyfin)
-    [ -n "$JF_TOKEN" ] || hold "SERVER=jellyfin but JF_TOKEN is not set (Jellyfin API key)"
-    BACKEND=jellyfin ;;
-  emby)
-    [ -n "$EMBY_TOKEN" ] || hold "SERVER=emby but EMBY_TOKEN is not set (Emby API key)"
-    BACKEND=emby ;;
+  plex|jellyfin|emby) BACKEND="$SERVER" ;;
   auto)
+    [ -z "$SERVER_TOKEN" ] || hold "SERVER_TOKEN is set but SERVER is not: use SERVER=plex, SERVER=jellyfin or SERVER=emby"
     case "${PLEX_TOKEN:+p}${JF_TOKEN:+j}${EMBY_TOKEN:+e}" in
       p) BACKEND=plex ;;
       j) BACKEND=jellyfin ;;
       e) BACKEND=emby ;;
-      '') hold "set PLEX_TOKEN (plex), JF_TOKEN (jellyfin) or EMBY_TOKEN (emby)" ;;
+      '') hold "set SERVER (plex, jellyfin or emby), SERVER_URL and SERVER_TOKEN" ;;
       *) hold "more than one of PLEX_TOKEN, JF_TOKEN and EMBY_TOKEN is set: choose with SERVER=plex, SERVER=jellyfin or SERVER=emby" ;;
     esac ;;
-  *) hold "SERVER='${SERVER}' is not valid: use auto, plex, jellyfin or emby" ;;
+  *) hold "SERVER='${SERVER}' is not valid: use plex, jellyfin or emby" ;;
 esac
+
+case "$BACKEND" in
+  plex)
+    TOKEN="$PLEX_TOKEN"; TOKEN_NAME=PLEX_TOKEN; DEFAULT_PORT=32400
+    OLD_URL="${PLEX_URL:-}"; OLD_HOST="${PLEX_HOST:-}"; OLD_PORT="${PLEX_PORT:-}" ;;
+  jellyfin)
+    TOKEN="$JF_TOKEN"; TOKEN_NAME=JF_TOKEN; DEFAULT_PORT=8096
+    OLD_URL="${JF_URL:-${JELLYFIN_URL:-}}"; OLD_HOST="${JF_HOST:-${JELLYFIN_HOST:-}}"; OLD_PORT="${JF_PORT:-${JELLYFIN_PORT:-}}" ;;
+  emby)
+    TOKEN="$EMBY_TOKEN"; TOKEN_NAME=EMBY_TOKEN; DEFAULT_PORT=8096
+    OLD_URL="${EMBY_URL:-}"; OLD_HOST="${EMBY_HOST:-}"; OLD_PORT="${EMBY_PORT:-}" ;;
+esac
+if [ -n "$SERVER_TOKEN" ]; then TOKEN="$SERVER_TOKEN"; TOKEN_NAME=SERVER_TOKEN; fi
+[ -n "$TOKEN" ] || hold "SERVER=${BACKEND} but SERVER_TOKEN is not set"
+
+SERVER_HOST="${SERVER_HOST:-${OLD_HOST:-127.0.0.1}}"
+SERVER_PORT="${SERVER_PORT:-${OLD_PORT:-${DEFAULT_PORT}}}"
+URL="${SERVER_URL:-${OLD_URL:-http://${SERVER_HOST}:${SERVER_PORT}}}"
+URL="${URL%/}"
 
 # Every server is asked for JSON, through different auth headers. Emby and
 # Jellyfin share the API used here (Jellyfin is a fork of Emby).
-if [ "$BACKEND" = "plex" ]; then
-  AUTH=(-H "Accept: application/json" -H "X-Plex-Token: ${PLEX_TOKEN}")
-  URL="$PLEX_URL"
-  LIBRARIES_ENDPOINT=/library/sections
-  TOKEN_NAME=PLEX_TOKEN
-elif [ "$BACKEND" = "emby" ]; then
-  AUTH=(-H "Accept: application/json" -H "X-Emby-Token: ${EMBY_TOKEN}")
-  URL="$EMBY_URL"
-  LIBRARIES_ENDPOINT=/Library/VirtualFolders
-  TOKEN_NAME=EMBY_TOKEN
-else
-  # Older Jellyfin releases only know X-Emby-Token; sending both keeps one
-  # image working from 10.8 to 12.x.
-  AUTH=(-H "Accept: application/json"
-        -H "Authorization: MediaBrowser Token=\"${JF_TOKEN}\""
-        -H "X-Emby-Token: ${JF_TOKEN}")
-  URL="$JF_URL"
-  LIBRARIES_ENDPOINT=/Library/VirtualFolders
-  TOKEN_NAME=JF_TOKEN
-fi
+case "$BACKEND" in
+  plex)
+    AUTH=(-H "Accept: application/json" -H "X-Plex-Token: ${TOKEN}")
+    LIBRARIES_ENDPOINT=/library/sections ;;
+  emby)
+    AUTH=(-H "Accept: application/json" -H "X-Emby-Token: ${TOKEN}")
+    LIBRARIES_ENDPOINT=/Library/VirtualFolders ;;
+  jellyfin)
+    # Older Jellyfin releases only know X-Emby-Token and 12.x rejects it
+    # without Authorization; sending both keeps one image working from 10.8.
+    AUTH=(-H "Accept: application/json"
+          -H "Authorization: MediaBrowser Token=\"${TOKEN}\""
+          -H "X-Emby-Token: ${TOKEN}")
+    LIBRARIES_ENDPOINT=/Library/VirtualFolders ;;
+esac
 
 DEBOUNCE="${DEBOUNCE:-20}"               # wait after an add before scanning
 DELETE_DEBOUNCE="${DELETE_DEBOUNCE:-5}"  # wait after a delete before scanning
